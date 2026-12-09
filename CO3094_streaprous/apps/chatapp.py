@@ -26,13 +26,13 @@ def reply(status: int, data: dict, cookies: dict | None = None) -> tuple:
 
 
 class WebGateway:
-    def __init__(self, server_address: tupe[str, int], download_dir: Path, http_port: int) -> None:
+    def __init__(self, server_address: tuple[str, int], download_dir: Path, http_port: int) -> None:
         self.server_address = server_address
         self.download_dir = download_dir
         self.cookie_name = f"session_{http_port}"
-        self.credentials: tuple[str, str] | None 
-        self.client: CollaborationClient | None
-        self.session_token: str | None 
+        self.credentials: tuple[str, str] | None = None
+        self.client: CollaborationClient | None = None
+        self.session_token: str | None = None
         self.login_lock = threading.Lock()
         self.history: list[dict] = []
         self.delivered_count = 0
