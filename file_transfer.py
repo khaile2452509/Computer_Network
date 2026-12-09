@@ -91,27 +91,23 @@ class FileTransferManager:
         waiter = asyncio.get_running_loop().create_future()
         self.waiters[key] = waiter
 
-        try:
-            payload = encode_message(MessageType.FILE, metadata_to_fields(metadata))
-            if payload is None:
-                raise ValueError(f"File name is too long: {metadata.filename}")
-            await self.transport.send(peer, session, file_id, MessageType.FILE, payload)
+        payload = encode_message(MessageType.FILE, metadata_to_fields(metadata))
+        if payload is None:
+            raise ValueError(f"File name is too long: {metadata.filename}")
+        await self.transport.send(peer, session, file_id, MessageType.FILE, payload)
 
-            stream = self.transport.get_sender(key)
-            for number, chunk in enumerate(self.iter_chunks(path), start=1):
-                if waiter.done():
-                    break
-                await stream.wait_for_space()
-                await self.transport.send(
-                    peer, session, file_id, MessageType.FILE_CHUNK, chunk,
-                    eof=number == metadata.total_chunks,
-                )
+        stream = self.transport.get_sender(key)
+        for number, chunk in enumerate(self.iter_chunks(path), start=1):
+            if waiter.done():
+                break
+            await stream.wait_for_space()
+            await self.transport.send(
+                peer, session, file_id, MessageType.FILE_CHUNK, chunk,
+                eof=number == metadata.total_chunks,
+            )
 
-            await stream.wait_drained()
-            await self.wait_completed(key, COMPLETION_TIMEOUT)
-        except (Exception, asyncio.CancelledError) as e:
-            await self.abort_transfer(key, str(e) or type(e).__name__)
-            raise
+        await stream.wait_drained()
+        await self.wait_completed(key, COMPLETION_TIMEOUT)
 
         del self.outgoing[key]
         del self.waiters[key]
@@ -153,11 +149,7 @@ class FileTransferManager:
         if staging is None:
             return
 
-        try:
-            staging.write(data)
-        except OSError as e:
-            await self.reject_incoming(key, f"Cannot write file: {e}")
-            return
+        staging.write(data)
 
         self.received_chunks[key] += 1
         self.last_activity[key] = time.monotonic()

@@ -50,13 +50,9 @@ class CollaborationClient:
         self.files = FileTransferManager(self.transport, self.download_dir)
         await self.transport.start()
 
-        try:
-            status, fields = await self.tracker("POST", "/login", {
-                "username": username, "token": token, **self.my_address(),
-            })
-        except OSError as e:
-            await self.transport.close()
-            raise ConnectionError(f"Cannot reach tracker {self.tracker_address}: {e}") from None
+        status, fields = await self.tracker("POST", "/login", {
+            "username": username, "token": token, **self.my_address(),
+        })
         if status != 200:
             await self.transport.close()
             raise PermissionError(f"Login failed: {fields.get('error')}")
@@ -132,11 +128,7 @@ class CollaborationClient:
         await self.send_heartbeat()
 
     async def submit_info(self) -> None:
-        try:
-            status, fields = await self.tracker("POST", "/submit-info", {**self.my_address(), "online": not self.away})
-        except OSError as e:
-            print(f"Tracker unreachable, chatting with known peers continues: {e}")
-            return
+        status, fields = await self.tracker("POST", "/submit-info", {**self.my_address(), "online": not self.away})
         if status == 401:
             print("Tracker session ended (logged in elsewhere or expired)")
             await self.disconnect(notify=False)
@@ -221,10 +213,7 @@ class CollaborationClient:
 
         await self.files.abort_all("Client disconnected")
         if notify:
-            try:
-                await self.tracker("POST", "/logout")
-            except OSError as e:
-                print(f"Logout not delivered: {e}")
+            await self.tracker("POST", "/logout")
         await self.transport.close()
 
 
@@ -252,37 +241,31 @@ async def main() -> None:
     print("Commands: <text> | /msg USER TEXT | /send USER PATH | /users | /quit")
 
     tasks = set()
-    try:
-        while client.session_id is not None:
-            line = (await asyncio.to_thread(input)).strip()
-            if not line:
-                continue
-            if not line.startswith("/"):
-                await client.send_message(line)
-                continue
+    while client.session_id is not None:
+        line = (await asyncio.to_thread(input)).strip()
+        if not line:
+            continue
+        if not line.startswith("/"):
+            await client.send_message(line)
+            continue
 
-            parts = shlex.split(line)
-            if parts[0] == "/quit":
-                break
-            elif parts[0] == "/users":
-                print("Online:", ", ".join(client.active_users))
-            elif parts[0] == "/msg" and len(parts) >= 3:
-                await client.send_message(" ".join(parts[2:]), parts[1])
-            elif parts[0] == "/send" and len(parts) == 3:
-                task = asyncio.create_task(run_file_send(client, Path(parts[2]), parts[1]))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
-            else:
-                print("Unknown command")
-    except EOFError:
-        pass
-    finally:
-        await client.disconnect()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        parts = shlex.split(line)
+        if parts[0] == "/quit":
+            break
+        elif parts[0] == "/users":
+            print("Online:", ", ".join(client.active_users))
+        elif parts[0] == "/msg" and len(parts) >= 3:
+            await client.send_message(" ".join(parts[2:]), parts[1])
+        elif parts[0] == "/send" and len(parts) == 3:
+            task = asyncio.create_task(run_file_send(client, Path(parts[2]), parts[1]))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        else:
+            print("Unknown command")
+
+    await client.disconnect()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())

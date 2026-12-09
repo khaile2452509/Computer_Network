@@ -248,26 +248,18 @@ class ReliableUDP:
             packet.msg_type, packet.session, packet.sequence, len(payload), 0, payload,
             packet.ack, packet.eof, packet.rcv_buffer_size,
         )
-        try:
-            await asyncio.get_running_loop().sock_sendto(self.sock, pack_packet(wire_packet), peer)
-        except OSError as e:
-            print(f"Send to {peer} failed: {e}")
+        await asyncio.get_running_loop().sock_sendto(self.sock, pack_packet(wire_packet), peer)
 
     async def receive_loop(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
-            try:
-                datagram, peer = await loop.sock_recvfrom(self.sock, 65535)
-                packet = unpack_packet(datagram)
-                if packet is None or packet.length != len(packet.payload):
-                    continue
-                if self.cipher:
-                    packet.payload = self.cipher.decrypt(packet.payload, associated_data(packet))
-                await self.dispatch_packet(packet, peer)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                print(f"Dropped packet: {e}")
+            datagram, peer = await loop.sock_recvfrom(self.sock, 65535)
+            packet = unpack_packet(datagram)
+            if packet is None or packet.length != len(packet.payload):
+                continue
+            if self.cipher:
+                packet.payload = self.cipher.decrypt(packet.payload, associated_data(packet))
+            await self.dispatch_packet(packet, peer)
 
     async def dispatch_packet(self, packet: Packet, peer: Address) -> None:
         decoded = decode_stream_payload(packet.payload)
@@ -298,12 +290,9 @@ class ReliableUDP:
         while True:
             now = time.monotonic()
             for sender in list(self.senders.values()):
-                try:
-                    await sender.handle_timeouts(now)
-                    await sender.probe_window(now)
-                    await sender.send_ready(now)
-                except Exception as e:
-                    print(f"Timer error on stream {sender.stream_id}: {e}")
+                await sender.handle_timeouts(now)
+                await sender.probe_window(now)
+                await sender.send_ready(now)
             await asyncio.sleep(TIMER_TICK)
 
     async def release_stream(self, key: StreamKey) -> None:
