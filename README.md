@@ -1,42 +1,56 @@
+## Kiến trúc
+
+```
+                                         ┌─► tracker #1 :9001 ─┐
+peer (start_chatapp / client.py) ─HTTP─► proxy :8080 (round-robin) ├─► db/tracker.db (dùng chung)
+  /login /submit-info /get-list /logout   └─► tracker #2 :9002 ─┘
+
+peer alice ══ reliable UDP (tin nhắn, file) ══ peer bob      ← đi thẳng, không qua tracker
+```
+
+- **Proxy** (`start_proxy.py`) là load balancer của thầy: chia request theo `Host: tracker.local` cho các tracker.
+- **Tracker** (`start_tracker.py`) giữ danh sách peer cùng IP:port. Các tracker không giữ gì trong RAM, mọi thứ nằm
+  trong một file SQLite, nên request rơi vào tracker nào cũng trả lời được.
+- **Peer** đăng ký với tracker, lấy danh sách peer, rồi gửi tin nhắn và file thẳng cho nhau bằng reliable UDP.
+
 ## Cài đặt
 
-Cần Python 3.11 trở lên.
+Cần Python 3.11 trở lên. Phần web dùng raw socket nên cần Linux, `sudo` và `iptables`.
 
 ```bash
-cd assignment_1
 pip install -r requirements.txt
 ```
 
-## Chạy với giao diện web
+## Chạy: 1 máy server, các máy còn lại là client
 
-Webapp chạy trên framework của thầy, dùng raw socket nên cần `sudo`. Nó phải chạy trên IP của
-một card mạng thật, không dùng `127.0.0.1` vì framework từ chối loopback. Xem IP bằng `ip -br addr`.
+Ví dụ máy server `192.168.56.103`, client `192.168.56.101` và `192.168.56.102`. Xem IP bằng `ip -br addr`.
+Không dùng `127.0.0.1` cho web vì framework từ chối loopback.
 
-Mở 3 terminal, thay `192.168.1.7` bằng IP của máy:
-
-```bash
-python3 server.py --port 9000
-cd CO3094_streaprous
-sudo python3 start_chatapp.py --server-ip 192.168.1.7 --server-port 8001
-sudo python3 start_chatapp.py --server-ip 192.168.1.7 --server-port 8002
-```
-
-Mở `http://192.168.1.7:8001/chat.html` và `http://192.168.1.7:8002/chat.html`, đăng nhập
-mỗi trang bằng một tài khoản, rồi nhập đường dẫn file trên máy để gửi. File nhận được lưu ở
-`downloads/<cổng>/`. Nếu `server.py` (tracker) ở máy khác, thêm `--chat-host <IP tracker>`.
-
-
-## Chạy bằng dòng lệnh
-
-Không cần `sudo`. Mở 3 terminal trong thư mục `assignment_1`:
+**Máy server**: sửa IP trong khối `host "tracker.local"` của `CO3094_streaprous/config/proxy.conf`
+thành IP máy server, rồi mở 3 terminal trong `CO3094_streaprous`:
 
 ```bash
-python3 server.py --port 9000
-python3 client.py alice alice123 --port 9000
-python3 client.py bob bob123 --port 9000
+sudo python3 start_tracker.py --server-ip 192.168.56.103 --server-port 9001
+sudo python3 start_tracker.py --server-ip 192.168.56.103 --server-port 9002
+python3 start_proxy.py --server-ip 192.168.56.103 --server-port 8080
 ```
 
-Nếu client ở máy khác, thêm `--host <IP server>` và mở cổng UDP 9000 trên firewall.
+**Mỗi máy client** (trong `CO3094_streaprous`, đổi `--server-ip` thành IP máy đó):
+
+```bash
+sudo python3 start_chatapp.py --server-ip 192.168.56.101 --server-port 8001 --tracker-host 192.168.56.103
+```
+
+Mở `http://192.168.56.101:8001/chat.html`, đăng nhập, rồi chat theo kênh, bấm tên người online để nhắn riêng,
+hoặc nhập đường dẫn file trên máy để gửi. File nhận được lưu ở `downloads/<cổng>/`.
+
+Log của proxy in xen kẽ `forwarded to …:9001` và `…:9002`: đó là load balancing.
+
+## Chạy bằng dòng lệnh (không cần giao diện web)
+
+```bash
+python3 client.py alice alice123 --host 192.168.56.103 --port 8080
+```
 
 | Lệnh trong client | Tác dụng |
 | --- | --- |
@@ -46,10 +60,16 @@ Nếu client ở máy khác, thêm `--host <IP server>` và mở cổng UDP 9000
 | `/users` | Xem người đang online |
 | `/quit` | Đăng xuất |
 
-File nhận được lưu ở `downloads/<username>/`.
+Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`, `user1/pass1` đến `user20/pass20`.
 
-Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`,
-`user1/pass1` đến `user20/pass20`.
+## API
+
+| Tracker (qua proxy) | Peer webapp (`start_chatapp`) |
+| --- | --- |
+| `POST /login`: kiểm tra mật khẩu, đăng ký IP:port | `POST /login`, `POST /logout` |
+| `POST /submit-info`: heartbeat, online/away | `GET /get-list`: người online, kênh, tin nhắn |
+| `GET /get-list`: danh sách peer | `POST /add-list`: tham gia kênh |
+| `POST /logout` | `POST /connect-peer`, `/send-peer`, `/broadcast-peer`, `/send-file` |
 
 ## Cấu trúc code
 
@@ -61,12 +81,8 @@ Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`,
 | `reliable_udp.py` | Socket UDP, gửi, nhận, ACK, gửi lại |
 | `file_transfer.py` | Metadata, chia chunk, file tạm, kiểm tra khi hoàn tất |
 | `security.py` | Mã hóa AES-GCM, kiểm tra đăng nhập |
-| `server.py` | Phiên đăng nhập, định tuyến chat, chuyển tiếp file |
-| `client.py` | API của client và vòng lặp lệnh |
-| `CO3094_streaprous/apps/chatapp.py` | API web của chat (`/api/login`, `/api/state`…), gọi `CollaborationClient` |
-| `CO3094_streaprous/start_chatapp.py` | Chạy webapp chat, giống `start_sampleapp.py` |
-| `CO3094_streaprous/` | Framework của thầy: điền các TODO, thêm hàm mới cho gateway, app chat và trang `www/chat.html` |
-
-
-
-
+| `client.py` | Peer: đăng ký với tracker qua HTTP, chat và gửi file P2P, vòng lặp lệnh |
+| `CO3094_streaprous/apps/trackerapp.py` | Tracker: API HTTP, lưu peer trong SQLite |
+| `CO3094_streaprous/apps/chatapp.py` | Webapp của peer: API cho `www/chat.html`, gọi `CollaborationClient` |
+| `CO3094_streaprous/start_tracker.py`, `start_chatapp.py` | Chạy tracker và webapp, giống `start_sampleapp.py` |
+| `CO3094_streaprous/` | Framework của thầy: điền các TODO, thêm app tracker, app chat và trang `www/chat.html` |

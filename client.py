@@ -2,42 +2,42 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from pathlib import Path
+import random
 import shlex
 import socket
 import time
 
 from file_transfer import FileTransferManager
 from log_file import start_log_file
-from protocol import (
-    Address, CHAT_STREAM, CONTROL_STREAM, Message, MessageType, Packet, decode_message,
-    encode_message,
-)
+from protocol import Address, CHAT_STREAM, Message, MessageType, Packet, decode_message, encode_message
 from reliable_udp import MessageAssembler, ReliableUDP
 from security import PayloadCipher, load_key
 
-AUTH_TIMEOUT = 10.0
-LOGOUT_TIMEOUT = 2.0
 HEARTBEAT_INTERVAL = 5.0
-SERVER_TIMEOUT = 30.0
+TRACKER_TIMEOUT = 15.0
+TRACKER_HOST = "tracker.local"
 
 
 class CollaborationClient:
-    """A peer: logs in to the tracker, then chats and sends files directly to other peers."""
+    """A peer: registers with the tracker over HTTP (through the proxy), then chats and
+    sends files directly to other peers over reliable UDP."""
 
-    def __init__(self, server_address: Address, download_dir: Path, key: bytes | None = None) -> None:
-        host, port = server_address
-        self.server_address = (socket.gethostbyname(host), port)
+    def __init__(self, tracker_address: Address, download_dir: Path, key: bytes | None = None) -> None:
+        host, port = tracker_address
+        self.tracker_address = (socket.gethostbyname(host), port)
         self.download_dir = download_dir
         self.key = key or load_key()
         self.session_id: int | None = None
+        self.tracker_session = ""
         self.username = ""
+        self.away = False
         self.active_users: list[str] = []
         self.peers: dict[str, Address] = {}
         self.messages: list[Message] = []
         self.errors: list[Message] = []
         self.next_msg_id = 0
-        self.last_server_seen = 0.0
         self.assembler = MessageAssembler()
         self.heartbeat_task: asyncio.Task | None = None
 
@@ -47,22 +47,79 @@ class CollaborationClient:
         self.files = FileTransferManager(self.transport, self.download_dir)
         await self.transport.start()
 
-        self.auth_waiter = asyncio.get_running_loop().create_future()
-        payload = encode_message(MessageType.AUTH, {"Username": username, "Token": token})
-        await self.transport.send(self.server_address, 0, CONTROL_STREAM, MessageType.AUTH, payload)
-
-        done, _ = await asyncio.wait({self.auth_waiter}, timeout=AUTH_TIMEOUT)
-        if not done:
+        try:
+            status, fields = await self.tracker("POST", "/login", {
+                "username": username, "token": token, **self.my_address(),
+            })
+        except OSError as e:
             await self.transport.close()
-            raise ConnectionError(f"No AUTH_ACK from server {self.server_address}")
-        fields = self.auth_waiter.result()
-        if fields["Status"] != "OK":
+            raise ConnectionError(f"Cannot reach tracker {self.tracker_address}: {e}") from None
+        if status != 200:
             await self.transport.close()
-            raise PermissionError(f"Login failed: {fields['Status']}")
+            raise PermissionError(f"Login failed: {fields.get('error')}")
 
-        self.session_id = fields["Session_ID"]
-        self.last_server_seen = time.monotonic()
+        self.tracker_session = fields["session"]
+        self.session_id = random.randrange(1, 2 ** 32)
+        await self.update_peers(fields)
         self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
+
+    def my_address(self) -> dict:
+        """The IP other peers reach us at: the local IP of the interface that reaches the tracker."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(self.tracker_address)
+            ip = probe.getsockname()[0]
+        return {"ip": ip, "port": self.transport.local_address[1]}
+
+    async def tracker(self, method: str, path: str, fields: dict | None = None) -> tuple[int, dict]:
+        return await asyncio.to_thread(self.tracker_request, method, path, fields or {})
+
+    def tracker_request(self, method: str, path: str, fields: dict) -> tuple[int, dict]:
+        """One HTTP request over a plain TCP socket to the proxy, which load-balances it to a tracker."""
+        body = json.dumps(fields).encode()
+        head = (f"{method} {path} HTTP/1.1\r\nHost: {TRACKER_HOST}\r\n"
+                f"Authorization: Bearer {self.tracker_session}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+        with socket.create_connection(self.tracker_address, timeout=TRACKER_TIMEOUT) as conn:
+            conn.sendall(head.encode() + body)
+            response = b""
+            while chunk := conn.recv(4096):
+                response += chunk
+        if not response:
+            raise ConnectionError("empty reply from tracker")
+        status_line, _, rest = response.partition(b"\r\n")
+        payload = rest.partition(b"\r\n\r\n")[2]
+        fields = json.loads(payload) if payload.startswith(b"{") else {"error": payload.decode(errors="replace")}
+        return int(status_line.split()[1]), fields
+
+    async def update_peers(self, fields: Message) -> None:
+        peers = {name: tuple(address) for name, address in fields["peers"].items()}
+        for gone in set(self.peers.values()) - set(peers.values()):
+            await self.transport.release_session(gone, self.session_id)
+        self.active_users = fields["users"]
+        self.peers = peers
+
+    async def heartbeat_loop(self) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL)
+            await self.submit_info()
+            await self.files.cleanup_expired(time.monotonic())
+
+    async def submit_info(self) -> None:
+        """Tell the tracker we are alive (and online or away), and refresh the peer list."""
+        try:
+            status, fields = await self.tracker("POST", "/submit-info", {**self.my_address(), "online": not self.away})
+        except OSError as e:
+            print(f"Tracker unreachable, chatting with known peers continues: {e}")
+            return
+        if status == 401:
+            print("Tracker session ended (logged in elsewhere or expired)")
+            await self.disconnect(notify=False)
+        elif status == 200:
+            await self.update_peers(fields)
+
+    async def set_presence(self, online: bool) -> None:
+        self.away = not online
+        await self.submit_info()
 
     async def send_message(self, text: str, receiver: str = "ALL", channel: str = "general") -> None:
         """Send straight to the receiver, or to every peer for ALL. The tracker never sees it."""
@@ -98,32 +155,15 @@ class CollaborationClient:
         return self.session_id
 
     async def handle_delivery(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
-        if peer == self.server_address:
-            self.last_server_seen = time.monotonic()
-            await self.handle_tracker_packet(packet, stream_id, data, peer)
-        elif peer in self.peers.values():
-            await self.handle_peer_packet(packet, stream_id, data, peer)
-
-    async def handle_tracker_packet(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
-        fields = self.decode(packet, stream_id, data, peer)
-        if fields is None:
+        if peer not in self.peers.values():
             return
-        if packet.msg_type == MessageType.AUTH_ACK and not self.auth_waiter.done():
-            self.auth_waiter.set_result(fields)
-        elif packet.msg_type == MessageType.USER_LIST:
-            self.active_users = fields["Users"]
-            peers = {name: tuple(address) for name, address in fields["Peers"].items()}
-            for gone in set(self.peers.values()) - set(peers.values()):
-                await self.transport.release_session(gone, self.session_id)
-            self.peers = peers
-
-    async def handle_peer_packet(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
         if packet.msg_type == MessageType.FILE_CHUNK:
             await self.files.handle_chunk(peer, packet, stream_id, data)
             return
-        fields = self.decode(packet, stream_id, data, peer)
-        if fields is None:
+        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
+        if whole is None:
             return
+        fields = decode_message(packet.msg_type, whole)
 
         if packet.msg_type == MessageType.ACK_FILE:
             await self.files.handle_file_ack((peer, packet.session, stream_id), fields)
@@ -136,59 +176,22 @@ class CollaborationClient:
         elif packet.msg_type == MessageType.FILE:
             await self.files.handle_metadata(peer, packet.session, fields)
 
-    def decode(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> Message | None:
-        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
-        return None if whole is None else decode_message(packet.msg_type, whole)
-
-    async def set_presence(self, online: bool) -> None:
-        payload = encode_message(MessageType.PRESENCE, {"Online": online})
-        await self.transport.send(
-            self.server_address, self.require_session(), CONTROL_STREAM,
-            MessageType.PRESENCE, payload,
-        )
-
-    async def heartbeat_loop(self) -> None:
-        while True:
-            await asyncio.sleep(HEARTBEAT_INTERVAL)
-            now = time.monotonic()
-            if now - self.last_server_seen > SERVER_TIMEOUT:
-                print("Lost connection to server")
-                await self.disconnect(notify=False)
-                return
-            try:
-                payload = encode_message(
-                    MessageType.HEARTBEAT, {"Sender": self.username, "Timestamp": time.time()},
-                )
-                await self.transport.send(
-                    self.server_address, self.require_session(), CONTROL_STREAM,
-                    MessageType.HEARTBEAT, payload,
-                )
-                await self.files.cleanup_expired(now)
-            except (ConnectionError, ValueError) as e:
-                print(f"Heartbeat failed: {e}")
-
     async def disconnect(self, notify: bool = True) -> None:
         if self.session_id is None:
             return
-        session_id, self.session_id = self.session_id, None
+        self.session_id = None
 
-        task = self.heartbeat_task
-        self.heartbeat_task = None
+        task, self.heartbeat_task = self.heartbeat_task, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
         await self.files.abort_all("Client disconnected")
         if notify:
-            payload = encode_message(MessageType.LOGOUT, {"Username": self.username})
             try:
-                await self.transport.send(
-                    self.server_address, session_id, CONTROL_STREAM, MessageType.LOGOUT, payload,
-                )
-                stream = self.transport.get_sender((self.server_address, session_id, CONTROL_STREAM))
-                await asyncio.wait_for(stream.wait_drained(), LOGOUT_TIMEOUT)
-            except (ConnectionError, ValueError, asyncio.TimeoutError):
-                pass
+                await self.tracker("POST", "/logout")
+            except OSError as e:
+                print(f"Logout not delivered: {e}")
         await self.transport.close()
 
 
@@ -201,11 +204,11 @@ async def run_file_send(client: CollaborationClient, path: Path, receiver: str) 
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="Reliable UDP collaboration client")
+    parser = argparse.ArgumentParser(description="P2P chat client (tracker reached through the proxy)")
     parser.add_argument("username")
     parser.add_argument("token")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--host", default="127.0.0.1", help="proxy (load balancer) IP")
+    parser.add_argument("--port", type=int, default=8080, help="proxy port")
     parser.add_argument("--downloads", type=Path, default=Path("downloads"))
     args = parser.parse_args()
     start_log_file(f"client_{args.username}")

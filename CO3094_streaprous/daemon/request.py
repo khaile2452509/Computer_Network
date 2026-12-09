@@ -135,9 +135,7 @@ class Request():
             #
 
         cookies = self.headers.get('cookie', '')
-            #
-            #  TODO: implement the cookie function here
-            #        by parsing the header            #
+        self.cookies = dict(part.strip().split('=', 1) for part in cookies.split(';') if '=' in part)
 
         return
 

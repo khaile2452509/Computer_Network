@@ -142,10 +142,10 @@ class HttpAdapter:
         response = b""
         try:
             if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
+                result = req.hook(headers=req.headers, body=req.body)
+                if inspect.iscoroutine(result):
+                    result = asyncio.run(result)
+                response = resp.build_hook_response(result)
             else:
                 # Build response
                 response = resp.build_response(req)
@@ -470,14 +470,14 @@ class HttpAdapter:
         :rtype: dict
         """
         headers = {}
-        #
-        # TODO: build your authentication here
-        #       username, password =...
-        # we provide dummy auth here
-        #
-        username, password = ("user1", "password")
+        # Credentials come from the proxy URL itself: http://user:password@host:port
+        import base64
+        from urllib.parse import urlparse
+        parsed = urlparse(proxy)
+        username, password = parsed.username, parsed.password or ""
 
         if username:
-            headers["Proxy-Authorization"] = (username, password)
+            token = base64.b64encode("{}:{}".format(username, password).encode("utf-8")).decode("ascii")
+            headers["Proxy-Authorization"] = "Basic {}".format(token)
 
         return headers
