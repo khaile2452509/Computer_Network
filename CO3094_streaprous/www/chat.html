@@ -31,6 +31,10 @@
   #progress li { margin-bottom:8px; }
   progress { display:block; width:100%; height:10px; accent-color:var(--accent); }
   [hidden] { display:none !important; }
+  .channels li, #users li { display:flex; justify-content:space-between; gap:6px; padding:4px 6px; border-radius:6px; cursor:pointer; }
+  .channels li:hover, #users li:hover { background:var(--bg); }
+  .channels li.active { background:var(--accent); color:#fff; }
+  .badge { background:var(--bad); color:#fff; border-radius:9px; padding:0 7px; font-size:12px; }
 </style>
 </head>
 <body>
@@ -53,10 +57,9 @@
     <div class="layout">
       <div>
         <section>
-          <h2>Tin nhắn</h2>
+          <h2 id="channel-title"></h2>
           <ul id="messages" aria-live="polite"></ul>
           <form id="message-form">
-            <select id="message-to" aria-label="Người nhận"></select>
             <input id="message-text" class="grow" maxlength="900" placeholder="Nhập tin nhắn" required>
             <button>Gửi</button>
           </form>
@@ -75,7 +78,15 @@
       </div>
       <div>
         <section>
-          <h2>Đang online</h2>
+          <h2>Kênh</h2>
+          <ul id="channels" class="channels"></ul>
+          <form id="channel-form" style="margin-top:8px">
+            <input id="channel-name" class="grow" maxlength="32" placeholder="Tham gia kênh mới" required>
+            <button>+</button>
+          </form>
+        </section>
+        <section>
+          <h2>Đang online (bấm để nhắn riêng)</h2>
           <ul id="users"></ul>
         </section>
         <section>
@@ -92,6 +103,9 @@
 const $ = (id) => document.getElementById(id);
 const STATUS_TEXT = { SENDING: "Đang gửi", DONE: "Đã gửi xong", FAILED: "Thất bại" };
 let pollTimer = null;
+let current = "general";
+let lastState = null;
+const seen = {};
 
 async function api(method, path, body) {
   const response = await fetch(path, {
@@ -155,16 +169,41 @@ function render(state) {
   $("login-view").hidden = true;
   $("chat-view").hidden = false;
   $("title").textContent = "Xin chào, " + state.username;
-  fillList($("users"), state.users);
-
+  lastState = state;
   const others = state.users.filter((user) => user !== state.username);
-  fillSelect($("message-to"), [["ALL", "Mọi người"], ...others.map((user) => [user, user])]);
+  fillList($("users"), others);
+  $("users").querySelectorAll("li").forEach((item) => {
+    item.onclick = () => openPeer(item.textContent);
+  });
   fillSelect($("file-to"), others.map((user) => [user, user]));
+  if (!state.channels.includes(current)) current = "general";
 
+  const counts = {};
+  for (const m of state.messages) counts[m.channel] = (counts[m.channel] || 0) + 1;
+  if (seen[current] === undefined || document.visibilityState === "visible") seen[current] = counts[current] || 0;
+  let unreadTotal = 0;
+  $("channels").replaceChildren(...state.channels.map((channel) => {
+    if (seen[channel] === undefined) seen[channel] = counts[channel] || 0;
+    const unread = (counts[channel] || 0) - seen[channel];
+    unreadTotal += unread;
+    const item = document.createElement("li");
+    item.className = channel === current ? "active" : "";
+    item.append(channel.startsWith("@") ? channel : "#" + channel);
+    if (unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = unread;
+      item.append(badge);
+    }
+    item.onclick = () => { current = channel; render(lastState); };
+    return item;
+  }));
+  document.title = (unreadTotal > 0 ? "(" + unreadTotal + ") " : "") + "Chat";
+
+  $("channel-title").textContent = current.startsWith("@") ? "Nhắn riêng với " + current.slice(1) : "Kênh #" + current;
   const box = $("messages");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  fillList(box, state.messages.map((m) =>
-    (m.Receiver === "ALL" ? "" : "[riêng → " + m.Receiver + "] ") + m.Sender + ": " + m.Text));
+  fillList(box, state.messages.filter((m) => m.channel === current).map((m) => m.Sender + ": " + m.Text));
   if (atBottom) box.scrollTop = box.scrollHeight;
 
   renderProgress(state.progress);
@@ -177,7 +216,7 @@ function render(state) {
 
 async function poll() {
   try {
-    render(await api("GET", "/api/state"));
+    render(await api("GET", "/get-list"));
   } catch (error) {
     if (error.status === 401) { showLogin(); return; }
   }
@@ -189,7 +228,7 @@ $("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   $("login-error").textContent = "";
   try {
-    await api("POST", "/api/login", { username: $("username").value, token: $("token").value });
+    await api("POST", "/login", { username: $("username").value, token: $("token").value });
     $("token").value = "";
     poll();
   } catch (error) {
@@ -198,7 +237,7 @@ $("login-form").addEventListener("submit", async (event) => {
 });
 
 $("logout").addEventListener("click", async () => {
-  await api("POST", "/api/logout").catch(() => {});
+  await api("POST", "/logout").catch(() => {});
   showLogin();
 });
 
@@ -206,7 +245,12 @@ $("message-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   $("action-error").textContent = "";
   try {
-    await api("POST", "/api/message", { text: $("message-text").value, receiver: $("message-to").value });
+    const text = $("message-text").value;
+    if (current.startsWith("@")) {
+      await api("POST", "/send-peer", { peer: current.slice(1), text });
+    } else {
+      await api("POST", "/broadcast-peer", { channel: current, text });
+    }
     $("message-text").value = "";
   } catch (error) {
     $("action-error").textContent = error.message;
@@ -217,8 +261,32 @@ $("file-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   $("action-error").textContent = "";
   try {
-    await api("POST", "/api/send-file", { path: $("file-path").value, receiver: $("file-to").value });
+    await api("POST", "/send-file", { path: $("file-path").value, receiver: $("file-to").value });
     $("file-path").value = "";
+  } catch (error) {
+    $("action-error").textContent = error.message;
+  }
+});
+
+async function openPeer(peer) {
+  $("action-error").textContent = "";
+  try {
+    current = (await api("POST", "/connect-peer", { peer })).channel;
+    render(await api("GET", "/get-list"));
+  } catch (error) {
+    $("action-error").textContent = error.message;
+  }
+}
+
+$("channel-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("action-error").textContent = "";
+  try {
+    const channel = $("channel-name").value.trim();
+    await api("POST", "/add-list", { channel });
+    current = channel;
+    $("channel-name").value = "";
+    render(await api("GET", "/get-list"));
   } catch (error) {
     $("action-error").textContent = error.message;
   }

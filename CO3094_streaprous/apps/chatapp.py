@@ -26,8 +26,8 @@ def reply(status: int, data: dict, cookies: dict | None = None) -> tuple:
 
 
 class WebGateway:
-    def __init__(self, servers: list[tuple[str, int]], download_dir: Path, http_port: int) -> None:
-        self.servers = servers
+    def __init__(self, server_address: tuple[str, int], download_dir: Path, http_port: int) -> None:
+        self.server_address = server_address
         self.download_dir = download_dir
         self.cookie_name = f"session_{http_port}"
         self.credentials: tuple[str, str] | None = None
@@ -42,11 +42,15 @@ class WebGateway:
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
         self.app = StreapRous()
-        self.app.route("/api/login", methods=["POST"])(self.handle(self.login, auth=False))
-        self.app.route("/api/logout", methods=["POST"])(self.handle(self.logout))
-        self.app.route("/api/state", methods=["GET"])(self.handle(self.state))
-        self.app.route("/api/message", methods=["POST"])(self.handle(self.send_message))
-        self.app.route("/api/send-file", methods=["POST"])(self.handle(self.send_file))
+        self.channels = ["general"]
+        self.app.route("/login", methods=["POST"])(self.handle(self.login, auth=False))
+        self.app.route("/logout", methods=["POST"])(self.handle(self.logout))
+        self.app.route("/get-list", methods=["GET"])(self.handle(self.state))
+        self.app.route("/add-list", methods=["POST"])(self.handle(self.add_list))
+        self.app.route("/connect-peer", methods=["POST"])(self.handle(self.connect_peer))
+        self.app.route("/send-peer", methods=["POST"])(self.handle(self.send_peer))
+        self.app.route("/broadcast-peer", methods=["POST"])(self.handle(self.broadcast_peer))
+        self.app.route("/send-file", methods=["POST"])(self.handle(self.send_file))
 
         self.last_poll = time.monotonic()
         self.away = False
@@ -95,11 +99,12 @@ class WebGateway:
                 if not self.same_credentials(username, token):
                     return reply(409, {"error": f"This gateway is in use by {self.client.username}"})
             else:
-                client = CollaborationClient(self.servers, self.download_dir)
+                client = CollaborationClient(self.server_address, self.download_dir)
                 self.call(client.connect(username, token))
                 self.client = client
                 self.credentials = (username, token)
                 self.history = []
+                self.channels = ["general"]
                 self.delivered_count = 0
                 self.transfers = []
                 self.away = False
@@ -149,7 +154,8 @@ class WebGateway:
         return {
             "username": self.client.username,
             "users": self.client.active_users,
-            "messages": self.history[-MAX_HISTORY:],
+            "channels": self.channels,
+            "messages": [m for m in self.history if m["channel"] in self.channels][-MAX_HISTORY:],
             "errors": self.client.errors[-5:],
             "transfers": self.transfers[-20:],
             "progress": self.client.files.progress(),
@@ -160,19 +166,51 @@ class WebGateway:
     def sync_history(self) -> None:
         new_messages = self.client.messages[self.delivered_count:]
         self.delivered_count += len(new_messages)
-        self.history.extend(new_messages)
+        for message in new_messages:
+            self.record(dict(message))
 
-    def send_message(self, fields: dict) -> tuple:
-        text, receiver = fields["text"], fields.get("receiver") or "ALL"
-        if not isinstance(text, str) or not isinstance(receiver, str) or not text:
-            raise ValueError("text and receiver must be non-empty text")
-        self.call(self.post_message(text, receiver))
+    def record(self, message: dict) -> None:
+        if message["Receiver"] == "ALL":
+            message["channel"] = message.get("Channel") or "general"
+        else:
+            other = message["Receiver"] if message["Sender"] == self.client.username else message["Sender"]
+            message["channel"] = "@" + other
+            if message["channel"] not in self.channels:
+                self.channels.append(message["channel"])
+        self.history.append(message)
+
+    def add_list(self, fields: dict) -> tuple:
+        channel = fields["channel"]
+        if not isinstance(channel, str) or not 0 < len(channel) <= 32 or channel.startswith("@"):
+            raise ValueError("channel must be 1-32 characters and not start with @")
+        if channel not in self.channels:
+            self.channels.append(channel)
+        return reply(200, {"channels": self.channels})
+
+    def connect_peer(self, fields: dict) -> tuple:
+        peer = fields["peer"]
+        if peer not in self.client.peers or peer == self.client.username:
+            raise ValueError(f"{peer} is not an online peer")
+        if "@" + peer not in self.channels:
+            self.channels.append("@" + peer)
+        return reply(200, {"channel": "@" + peer, "address": "%s:%d" % self.client.peers[peer]})
+
+    def send_peer(self, fields: dict) -> tuple:
+        return self.post(fields["text"], fields["peer"], "")
+
+    def broadcast_peer(self, fields: dict) -> tuple:
+        return self.post(fields["text"], "ALL", fields.get("channel") or "general")
+
+    def post(self, text, receiver, channel) -> tuple:
+        if not isinstance(text, str) or not isinstance(receiver, str) or not isinstance(channel, str) or not text:
+            raise ValueError("text, peer and channel must be text")
+        self.call(self.post_message(text, receiver, channel))
         return reply(200, {"status": "OK"})
 
-    async def post_message(self, text: str, receiver: str) -> None:
-        await self.client.send_message(text, receiver)
+    async def post_message(self, text: str, receiver: str, channel: str) -> None:
+        await self.client.send_message(text, receiver, channel)
         self.sync_history()
-        self.history.append({"Sender": self.client.username, "Receiver": receiver, "Text": text})
+        self.record({"Sender": self.client.username, "Receiver": receiver, "Channel": channel, "Text": text})
 
     def send_file(self, fields: dict) -> tuple:
         path, receiver = Path(fields["path"]), fields["receiver"]
@@ -196,8 +234,8 @@ class WebGateway:
             self.call(self.client.disconnect())
 
 
-def create_chatapp(ip, port, servers, download_dir):
+def create_chatapp(ip, port, server_address, download_dir):
     download_dir.mkdir(parents=True, exist_ok=True)
-    gateway = WebGateway(servers, download_dir, port)
+    gateway = WebGateway(server_address, download_dir, port)
     gateway.app.prepare_address(ip, port)
     gateway.app.run()
