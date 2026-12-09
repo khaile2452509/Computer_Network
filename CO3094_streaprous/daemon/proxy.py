@@ -103,7 +103,6 @@ def resolve_routing_policy(hostname, routes):
         if len(proxy_map) == 0:
             print("[Proxy] Emtpy resolved routing of hostname {}".format(hostname))
             print("Empty proxy_map result")
-            # Non mapped host: no backend, handle_client answers 404 right away.
             proxy_host = ''
             proxy_port = ''
         elif len(proxy_map) == 1:

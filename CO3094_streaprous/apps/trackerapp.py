@@ -1,8 +1,3 @@
-"""Tracker webapp: peers register their UDP address and fetch the list of online peers.
-
-Several tracker processes run behind the proxy (round-robin). They keep no state in memory:
-everything lives in one SQLite file, so any tracker can answer any request.
-"""
 from __future__ import annotations
 
 from contextlib import closing
@@ -29,7 +24,6 @@ def reply(status: int, data: dict) -> tuple:
 
 
 def database() -> sqlite3.Connection:
-    """Open the shared database and forget peers that stopped sending /submit-info."""
     DB_PATH.parent.mkdir(exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=5, isolation_level=None)
     db.execute("CREATE TABLE IF NOT EXISTS peers (username TEXT PRIMARY KEY, session TEXT,"
@@ -39,7 +33,6 @@ def database() -> sqlite3.Connection:
 
 
 def peer_list(db: sqlite3.Connection) -> dict:
-    """users: who to show as online. peers: where to reach every logged-in peer, away included."""
     rows = db.execute("SELECT username, ip, port, away FROM peers ORDER BY username").fetchall()
     return {"users": [name for name, _, _, away in rows if not away],
             "peers": {name: [ip, port] for name, ip, port, _ in rows}}
@@ -54,7 +47,6 @@ def peer_address(fields: dict) -> tuple[str, int]:
 
 
 def api(path: str, method: str, auth: bool = True):
-    """Register a JSON route. With auth, the peer must send 'Authorization: Bearer <session>'."""
     def register(func):
         def handler(headers, body):
             try:
@@ -78,7 +70,6 @@ def api(path: str, method: str, auth: bool = True):
 
 @api("/login", "POST", auth=False)
 def login(db, fields):
-    """Check the password and register the peer's UDP address. A new login replaces an old one."""
     username, password = fields["username"], fields["token"]
     if not isinstance(username, str) or not isinstance(password, str) or not verify_token(username, password):
         return reply(401, {"error": "INVALID_CREDENTIALS"})
@@ -95,7 +86,6 @@ def login(db, fields):
 
 @api("/submit-info", "POST")
 def submit_info(db, fields, username):
-    """Heartbeat: refresh the peer's address and online/away state, and return the peer list."""
     ip, port = peer_address(fields)
     away = 0 if fields.get("online", True) else 1
     db.execute("UPDATE peers SET ip = ?, port = ?, away = ?, last_seen = ? WHERE username = ?",

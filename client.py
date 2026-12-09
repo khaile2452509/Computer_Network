@@ -11,18 +11,20 @@ import time
 
 from file_transfer import FileTransferManager
 from log_file import start_log_file
-from protocol import Address, CHAT_STREAM, Message, MessageType, Packet, decode_message, encode_message
+from protocol import (
+    Address, CHAT_STREAM, CONTROL_STREAM, Message, MessageType, Packet, decode_message, encode_message,
+)
 from reliable_udp import MessageAssembler, ReliableUDP
 from security import PayloadCipher, load_key
 
 HEARTBEAT_INTERVAL = 5.0
+PEER_SILENCE = 15.0
+TRACKER_EVERY = 3
 TRACKER_TIMEOUT = 15.0
 TRACKER_HOST = "tracker.local"
 
 
 class CollaborationClient:
-    """A peer: registers with the tracker over HTTP (through the proxy), then chats and
-    sends files directly to other peers over reliable UDP."""
 
     def __init__(self, tracker_address: Address, download_dir: Path, key: bytes | None = None) -> None:
         host, port = tracker_address
@@ -33,8 +35,10 @@ class CollaborationClient:
         self.tracker_session = ""
         self.username = ""
         self.away = False
-        self.active_users: list[str] = []
         self.peers: dict[str, Address] = {}
+        self.last_heard: dict[str, float] = {}
+        self.remote_away: set[str] = set()
+        self.refresh_task: asyncio.Task | None = None
         self.messages: list[Message] = []
         self.errors: list[Message] = []
         self.next_msg_id = 0
@@ -61,10 +65,10 @@ class CollaborationClient:
         self.tracker_session = fields["session"]
         self.session_id = random.randrange(1, 2 ** 32)
         await self.update_peers(fields)
+        await self.send_heartbeat()
         self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
 
     def my_address(self) -> dict:
-        """The IP other peers reach us at: the local IP of the interface that reaches the tracker."""
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.connect(self.tracker_address)
             ip = probe.getsockname()[0]
@@ -74,7 +78,6 @@ class CollaborationClient:
         return await asyncio.to_thread(self.tracker_request, method, path, fields or {})
 
     def tracker_request(self, method: str, path: str, fields: dict) -> tuple[int, dict]:
-        """One HTTP request over a plain TCP socket to the proxy, which load-balances it to a tracker."""
         body = json.dumps(fields).encode()
         head = (f"{method} {path} HTTP/1.1\r\nHost: {TRACKER_HOST}\r\n"
                 f"Authorization: Bearer {self.tracker_session}\r\n"
@@ -95,17 +98,41 @@ class CollaborationClient:
         peers = {name: tuple(address) for name, address in fields["peers"].items()}
         for gone in set(self.peers.values()) - set(peers.values()):
             await self.transport.release_session(gone, self.session_id)
-        self.active_users = fields["users"]
         self.peers = peers
 
+    @property
+    def active_users(self) -> list[str]:
+        now = time.monotonic()
+        return sorted(name for name in self.peers if name == self.username or (
+            now - self.last_heard.get(name, -PEER_SILENCE) < PEER_SILENCE and name not in self.remote_away))
+
     async def heartbeat_loop(self) -> None:
+        tick = 0
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
-            await self.submit_info()
+            await self.send_heartbeat()
+            tick += 1
+            if tick % TRACKER_EVERY == 0:
+                await self.submit_info()
             await self.files.cleanup_expired(time.monotonic())
 
+    async def send_heartbeat(self) -> None:
+        if self.session_id is None:
+            return
+        payload = encode_message(MessageType.HEARTBEAT, {"Sender": self.username, "Online": not self.away})
+        for name, address in list(self.peers.items()):
+            if name != self.username:
+                await self.transport.send(address, self.session_id, CONTROL_STREAM, MessageType.HEARTBEAT, payload)
+
+    def refresh_soon(self) -> None:
+        if self.refresh_task is None or self.refresh_task.done():
+            self.refresh_task = asyncio.create_task(self.greet_new_peers())
+
+    async def greet_new_peers(self) -> None:
+        await self.submit_info()
+        await self.send_heartbeat()
+
     async def submit_info(self) -> None:
-        """Tell the tracker we are alive (and online or away), and refresh the peer list."""
         try:
             status, fields = await self.tracker("POST", "/submit-info", {**self.my_address(), "online": not self.away})
         except OSError as e:
@@ -119,10 +146,9 @@ class CollaborationClient:
 
     async def set_presence(self, online: bool) -> None:
         self.away = not online
-        await self.submit_info()
+        await self.send_heartbeat()
 
     async def send_message(self, text: str, receiver: str = "ALL", channel: str = "general") -> None:
-        """Send straight to the receiver, or to every peer for ALL. The tracker never sees it."""
         session_id = self.require_session()
         self.next_msg_id += 1
         payload = encode_message(MessageType.MSG, {
@@ -156,6 +182,8 @@ class CollaborationClient:
 
     async def handle_delivery(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
         if peer not in self.peers.values():
+            if packet.msg_type == MessageType.HEARTBEAT:
+                self.refresh_soon()
             return
         if packet.msg_type == MessageType.FILE_CHUNK:
             await self.files.handle_chunk(peer, packet, stream_id, data)
@@ -168,13 +196,19 @@ class CollaborationClient:
         if packet.msg_type == MessageType.ACK_FILE:
             await self.files.handle_file_ack((peer, packet.session, stream_id), fields)
         elif self.peers.get(fields.get("Sender")) != peer:
-            return  # Sender name does not match the address the tracker registered for it.
+            return
         elif packet.msg_type == MessageType.MSG:
             self.messages.append(fields)
             label = "private" if fields["Receiver"] != "ALL" else "all"
             print(f"[{label}] {fields['Sender']}: {fields['Text']}")
         elif packet.msg_type == MessageType.FILE:
             await self.files.handle_metadata(peer, packet.session, fields)
+        elif packet.msg_type == MessageType.HEARTBEAT:
+            self.last_heard[fields["Sender"]] = time.monotonic()
+            if fields["Online"]:
+                self.remote_away.discard(fields["Sender"])
+            else:
+                self.remote_away.add(fields["Sender"])
 
     async def disconnect(self, notify: bool = True) -> None:
         if self.session_id is None:

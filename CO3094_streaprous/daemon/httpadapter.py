@@ -470,7 +470,6 @@ class HttpAdapter:
         :rtype: dict
         """
         headers = {}
-        # Credentials come from the proxy URL itself: http://user:password@host:port
         import base64
         from urllib.parse import urlparse
         parsed = urlparse(proxy)

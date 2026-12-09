@@ -5,13 +5,15 @@
 peer (start_chatapp / client.py) ─HTTP─► proxy :8080 (round-robin) ├─► db/tracker.db (dùng chung)
   /login /submit-info /get-list /logout   └─► tracker #2 :9002 ─┘
 
-peer alice ══ reliable UDP (tin nhắn, file) ══ peer bob      ← đi thẳng, không qua tracker
+peer alice ══ reliable UDP (heartbeat, discovery, tin nhắn, file) ══ peer bob   ← đi thẳng, không qua tracker
 ```
 
 - **Proxy** (`start_proxy.py`) là load balancer của thầy: chia request theo `Host: tracker.local` cho các tracker.
 - **Tracker** (`start_tracker.py`) giữ danh sách peer cùng IP:port. Các tracker không giữ gì trong RAM, mọi thứ nằm
   trong một file SQLite, nên request rơi vào tracker nào cũng trả lời được.
-- **Peer** đăng ký với tracker, lấy danh sách peer, rồi gửi tin nhắn và file thẳng cho nhau bằng reliable UDP.
+- **Peer** đăng ký với tracker (HTTP), lấy danh sách địa chỉ, rồi mọi thứ khác đi thẳng giữa các peer bằng reliable UDP:
+  heartbeat 5 giây một lần (ai im lặng 15 giây là offline), discovery (người mới vào gửi heartbeat chào mọi người),
+  tin nhắn và file.
 
 ## Cài đặt
 
@@ -67,7 +69,7 @@ Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`, `user1/pass
 | Tracker (qua proxy) | Peer webapp (`start_chatapp`) |
 | --- | --- |
 | `POST /login`: kiểm tra mật khẩu, đăng ký IP:port | `POST /login`, `POST /logout` |
-| `POST /submit-info`: heartbeat, online/away | `GET /get-list`: người online, kênh, tin nhắn |
+| `POST /submit-info`: giữ đăng ký, lấy danh sách địa chỉ (15 giây một lần) | `GET /get-list`: người online, kênh, tin nhắn |
 | `GET /get-list`: danh sách peer | `POST /add-list`: tham gia kênh |
 | `POST /logout` | `POST /connect-peer`, `/send-peer`, `/broadcast-peer`, `/send-file` |
 
