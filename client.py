@@ -6,12 +6,13 @@ from pathlib import Path
 import shlex
 import socket
 import time
+import zlib
 
 from file_transfer import FileTransferManager
 from log_file import start_log_file
 from protocol import (
     Address, CHAT_STREAM, CONTROL_STREAM, Message, MessageType, Packet, decode_message,
-    encode_message,
+    encode_message, parse_addresses,
 )
 from reliable_udp import MessageAssembler, ReliableUDP
 from security import PayloadCipher, load_key
@@ -29,9 +30,9 @@ class CollaborationClient:
     username: str
     active_users: list[str]
 
-    def __init__(self, server_address: Address, download_dir: Path, key: bytes | None = None) -> None:
-        host, port = server_address
-        self.server_address = (socket.gethostbyname(host), port)
+    def __init__(self, servers: list[Address], download_dir: Path, key: bytes | None = None) -> None:
+        self.servers = [(socket.gethostbyname(host), port) for host, port in servers]
+        self.server_address = self.servers[0]
         self.download_dir = download_dir
         self.key = key or load_key()
         self.session_id = None
@@ -47,6 +48,23 @@ class CollaborationClient:
 
     async def connect(self, username: str, token: str) -> None:
         self.username = username
+        start = zlib.crc32(username.encode()) % len(self.servers)
+        for server in self.servers[start:] + self.servers[:start]:
+            self.server_address = server
+            fields = await self.authenticate(username, token)
+            if fields["Status"] not in ("NO_ANSWER", "SERVER_FULL"):
+                break
+
+        if fields["Status"] == "NO_ANSWER":
+            raise ConnectionError(f"No AUTH_ACK from servers {self.servers}")
+        if fields["Status"] != "OK":
+            raise PermissionError(f"Login failed: {fields['Status']}")
+
+        self.session_id = fields["Session_ID"]
+        self.last_server_seen = time.monotonic()
+        self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
+
+    async def authenticate(self, username: str, token: str) -> Message:
         self.transport = ReliableUDP(("0.0.0.0", 0), PayloadCipher(self.key), self.handle_delivery)
         self.files = FileTransferManager(self.transport, self.download_dir)
         await self.transport.start()
@@ -55,19 +73,11 @@ class CollaborationClient:
         payload = encode_message(MessageType.AUTH, {"Username": username, "Token": token})
         await self.transport.send(self.server_address, 0, CONTROL_STREAM, MessageType.AUTH, payload)
 
-        try:
-            fields = await asyncio.wait_for(self.auth_waiter, AUTH_TIMEOUT)
-        except asyncio.TimeoutError:
-            await self.transport.close()
-            raise ConnectionError(f"No AUTH_ACK from server {self.server_address}") from None
-
+        done, _ = await asyncio.wait({self.auth_waiter}, timeout=AUTH_TIMEOUT)
+        fields = self.auth_waiter.result() if done else {"Status": "NO_ANSWER"}
         if fields["Status"] != "OK":
             await self.transport.close()
-            raise PermissionError(f"Login failed: {fields['Status']}")
-
-        self.session_id = fields["Session_ID"]
-        self.last_server_seen = time.monotonic()
-        self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
+        return fields
 
     async def send_message(self, text: str, receiver: str = "ALL") -> None:
         session_id = self.require_session()
@@ -189,11 +199,13 @@ async def main() -> None:
     parser.add_argument("token")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--servers", default="")
     parser.add_argument("--downloads", type=Path, default=Path("downloads"))
     args = parser.parse_args()
     start_log_file(f"client_{args.username}")
 
-    client = CollaborationClient((args.host, args.port), args.downloads / args.username)
+    servers = parse_addresses(args.servers) or [(args.host, args.port)]
+    client = CollaborationClient(servers, args.downloads / args.username)
     await client.connect(args.username, args.token)
     print("Commands: <text> | /msg USER TEXT | /send USER PATH | /users | /quit")
 

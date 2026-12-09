@@ -4,6 +4,7 @@ from enum import IntEnum
 from typing import Any
 import json
 import random
+import socket
 import struct
 
 MAX_DATAGRAM_SIZE = 1200
@@ -156,3 +157,11 @@ def decode_stream_payload(payload: bytes) -> tuple[int, bytes]:
         print(f"Payload size exceeds limit: {len(fragment)} > {MAX_PAYLOAD_SIZE}")
         return
     return stream_id, fragment
+
+
+def parse_addresses(text: str) -> list[Address]:
+    addresses = []
+    for item in filter(None, text.split(",")):
+        host, port = item.rsplit(":", 1)
+        addresses.append((socket.gethostbyname(host), int(port)))
+    return addresses

@@ -1,33 +1,17 @@
 from __future__ import annotations
 
-import argparse
 import asyncio
-import atexit
 import hmac
 from http.cookies import CookieError, SimpleCookie
 import json
 import os
 from pathlib import Path
 import secrets
-import shutil
-import signal
-import subprocess
-import sys
 import threading
 import time
-import types
 
 from client import CollaborationClient
-from log_file import start_log_file
-sys.path.insert(0, str(Path(__file__).resolve().parent / "CO3094_streaprous"))
-try:
-    import netifaces
-except ImportError:
-    sys.modules["netifaces"] = types.ModuleType("netifaces")
-
 from daemon import StreapRous
-from daemon.backend import run_backend_reliable
-from streaprous_socket.streaprous_raw_connection import create_raw_socket
 
 CALL_TIMEOUT = 15.0
 BROWSER_TIMEOUT = 90.0
@@ -42,8 +26,8 @@ def reply(status: int, data: dict, cookies: dict | None = None) -> tuple:
 
 
 class WebGateway:
-    def __init__(self, server_address: tuple[str, int], download_dir: Path, http_port: int) -> None:
-        self.server_address = server_address
+    def __init__(self, servers: list[tuple[str, int]], download_dir: Path, http_port: int) -> None:
+        self.servers = servers
         self.download_dir = download_dir
         self.cookie_name = f"session_{http_port}"
         self.credentials: tuple[str, str] | None = None
@@ -111,7 +95,7 @@ class WebGateway:
                 if not self.same_credentials(username, token):
                     return reply(409, {"error": f"This gateway is in use by {self.client.username}"})
             else:
-                client = CollaborationClient(self.server_address, self.download_dir)
+                client = CollaborationClient(self.servers, self.download_dir)
                 self.call(client.connect(username, token))
                 self.client = client
                 self.credentials = (username, token)
@@ -212,88 +196,8 @@ class WebGateway:
             self.call(self.client.disconnect())
 
 
-class RstBlocker:
-    def __init__(self, port: int) -> None:
-        self.port = port
-        self.table = f"rudp_gateway_{port}"
-        self.nft = shutil.which("nft")
-        self.iptables = shutil.which("iptables")
-        self.iptables_rule = ["OUTPUT", "-p", "tcp", "--sport", str(port),
-                              "--tcp-flags", "RST", "RST", "-j", "DROP"]
-
-    def enable(self) -> None:
-        if self.nft:
-            subprocess.run([self.nft, "add", "table", "inet", self.table], check=True)
-            subprocess.run([self.nft, "add", "chain", "inet", self.table, "output",
-                            "{ type filter hook output priority 0 ; }"], check=True)
-            subprocess.run([self.nft, "add", "rule", "inet", self.table, "output", "tcp", "sport",
-                            str(self.port), "tcp", "flags", "&", "rst", "==", "rst", "drop"], check=True)
-        elif self.iptables:
-            subprocess.run([self.iptables, "-A", *self.iptables_rule], check=True)
-        else:
-            sys.exit("Need nft or iptables to block kernel RST packets")
-
-    def disable(self) -> None:
-        if self.nft:
-            subprocess.run([self.nft, "delete", "table", "inet", self.table], check=False)
-        elif self.iptables:
-            subprocess.run([self.iptables, "-D", *self.iptables_rule], check=False)
-
-
-def drop_privileges() -> None:
-    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-    if uid is None or gid is None:
-        print("Warning: SUDO_UID is not set, so the gateway keeps running as root")
-        return
-    os.setgroups([])
-    os.setegid(int(gid))
-    os.seteuid(int(uid))
-
-
-def restore_privileges() -> None:
-    if os.geteuid() != 0:
-        os.seteuid(0)
-        os.setegid(0)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Web gateway for the Reliable UDP chat")
-    parser.add_argument("--http-ip", required=True, help="IP of a real interface, not 127.0.0.1")
-    parser.add_argument("--http-port", type=int, default=8001)
-    parser.add_argument("--server-host", default="127.0.0.1", help="host of server.py")
-    parser.add_argument("--server-port", type=int, default=9000)
-    parser.add_argument("--downloads", type=Path, default=None)
-    args = parser.parse_args()
-
-    if args.http_ip.startswith("127.") or args.http_ip == "0.0.0.0":
-        sys.exit("--http-ip must be the IP of a real interface: the raw backend refuses loopback")
-    if os.geteuid() != 0:
-        sys.exit("Raw sockets need root. Run this gateway with sudo.")
-
-    download_dir = (args.downloads or Path("downloads") / str(args.http_port)).resolve()
-
-    blocker = RstBlocker(args.http_port)
-    blocker.enable()
-    def cleanup() -> None:
-        restore_privileges()
-        blocker.disable()
-    atexit.register(cleanup)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-
-    raw_socket = create_raw_socket()
-    drop_privileges()
-    start_log_file(f"gateway_{args.http_port}")
+def create_chatapp(ip, port, servers, download_dir):
     download_dir.mkdir(parents=True, exist_ok=True)
-
-    gateway = WebGateway((args.server_host, args.server_port), download_dir, args.http_port)
-    print(f"Open http://{args.http_ip}:{args.http_port}/chat.html")
-    try:
-        run_backend_reliable(args.http_ip, args.http_port, gateway.app.routes, raw_socket)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        gateway.shutdown()
-
-
-if __name__ == "__main__":
-    main()
+    gateway = WebGateway(servers, download_dir, port)
+    gateway.app.prepare_address(ip, port)
+    gateway.app.run()
