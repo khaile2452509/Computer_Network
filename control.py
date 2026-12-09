@@ -1,4 +1,3 @@
-"""Flow control per stream; congestion control and pacing per peer."""
 from __future__ import annotations
 
 import os

@@ -55,7 +55,8 @@ class CollaborationClient:
         })
         if status != 200:
             await self.transport.close()
-            raise PermissionError(f"Login failed: {fields.get('error')}")
+            print(f"Login failed: {fields.get('error')}")
+            return
 
         self.tracker_session = fields["session"]
         self.session_id = random.randrange(1, 2 ** 32)
@@ -83,7 +84,8 @@ class CollaborationClient:
             while chunk := conn.recv(4096):
                 response += chunk
         if not response:
-            raise ConnectionError("empty reply from tracker")
+            print("Empty reply from tracker")
+            return 0, {}
         status_line, _, rest = response.partition(b"\r\n")
         payload = rest.partition(b"\r\n\r\n")[2]
         fields = json.loads(payload) if payload.startswith(b"{") else {"error": payload.decode(errors="replace")}
@@ -141,13 +143,16 @@ class CollaborationClient:
 
     async def send_message(self, text: str, receiver: str = "ALL", channel: str = "general") -> None:
         session_id = self.require_session()
+        if session_id is None:
+            return
         self.next_msg_id += 1
         payload = encode_message(MessageType.MSG, {
             "Msg_ID": self.next_msg_id, "Sender": self.username, "Receiver": receiver,
             "Channel": channel, "Text": text,
         })
         if not payload:
-            raise ValueError("Message is too long")
+            print("Message is too long")
+            return
 
         if receiver == "ALL":
             targets = [address for name, address in self.peers.items() if name != self.username]
@@ -162,13 +167,16 @@ class CollaborationClient:
 
     async def send_file(self, path: Path, receiver: str) -> None:
         session_id = self.require_session()
+        if session_id is None:
+            return
         if receiver not in self.peers:
-            raise ValueError(f"{receiver} is not online")
+            print(f"{receiver} is not online")
+            return
         await self.files.send_file(self.peers[receiver], session_id, path, self.username, receiver)
 
-    def require_session(self) -> int:
+    def require_session(self) -> int | None:
         if self.session_id is None:
-            raise ConnectionError("Not connected")
+            print("Not connected")
         return self.session_id
 
     async def handle_delivery(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:

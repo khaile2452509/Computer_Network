@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -21,15 +20,18 @@ INCOMING_IDLE_TIMEOUT = 120.0
 COMPLETED_RETENTION = 300.0
 
 
-@dataclass
 class FileMetadata:
-    file_id: int
-    filename: str
-    total_size: int
-    total_chunks: int
-    checksum: str
-    sender: str
-    receiver: str
+    def __init__(
+        self, file_id: int, filename: str, total_size: int, total_chunks: int,
+        checksum: str, sender: str, receiver: str,
+    ) -> None:
+        self.file_id = file_id
+        self.filename = filename
+        self.total_size = total_size
+        self.total_chunks = total_chunks
+        self.checksum = checksum
+        self.sender = sender
+        self.receiver = receiver
 
 
 class FileTransferManager:
@@ -54,7 +56,10 @@ class FileTransferManager:
         rows = []
         for key, metadata in self.outgoing.items():
             sender = self.transport.senders.get(key)
-            done = max(0, sender.buffer.base - 1) if sender else 0
+            if sender is None:
+                done = 0
+            else:
+                done = max(0, sender.buffer.base - 1)
             rows.append({"direction": "send", "file": metadata.filename, "peer": metadata.receiver,
                          "done": min(done, metadata.total_chunks), "total": metadata.total_chunks})
         for key, metadata in self.incoming.items():
@@ -62,10 +67,11 @@ class FileTransferManager:
                          "done": self.received_chunks.get(key, 0), "total": metadata.total_chunks})
         return rows
 
-    def prepare_metadata(self, path: Path, sender: str, receiver: str) -> FileMetadata:
+    def prepare_metadata(self, path: Path, sender: str, receiver: str) -> FileMetadata | None:
         total_size = path.stat().st_size
         if total_size > MAX_FILE_SIZE:
-            raise ValueError(f"File is larger than 50 MiB: {path}")
+            print(f"File is larger than 50 MiB: {path}")
+            return None
         return FileMetadata(
             file_id=random.randrange(CHAT_STREAM + 1, 2 ** 32),
             filename=path.name,
@@ -85,6 +91,8 @@ class FileTransferManager:
         self, peer: Address, session: int, path: Path, sender: str, receiver: str,
     ) -> None:
         metadata = await asyncio.to_thread(self.prepare_metadata, path, sender, receiver)
+        if metadata is None:
+            return
         file_id = metadata.file_id
         key = (peer, session, file_id)
         self.outgoing[key] = metadata
@@ -93,7 +101,8 @@ class FileTransferManager:
 
         payload = encode_message(MessageType.FILE, metadata_to_fields(metadata))
         if payload is None:
-            raise ValueError(f"File name is too long: {metadata.filename}")
+            print(f"File name is too long: {metadata.filename}")
+            return
         await self.transport.send(peer, session, file_id, MessageType.FILE, payload)
 
         stream = self.transport.get_sender(key)
@@ -101,6 +110,8 @@ class FileTransferManager:
             if waiter.done():
                 break
             await stream.wait_for_space()
+            if stream.failed:
+                break
             await self.transport.send(
                 peer, session, file_id, MessageType.FILE_CHUNK, chunk,
                 eof=number == metadata.total_chunks,
@@ -191,7 +202,7 @@ class FileTransferManager:
     async def wait_completed(self, key: StreamKey, timeout: float) -> None:
         fields = await asyncio.wait_for(self.waiters[key], timeout)
         if fields.get("Status") != "OK":
-            raise RuntimeError(f"Receiver rejected file: {fields.get('Reason')}")
+            print(f"Receiver rejected file: {fields.get('Reason')}")
 
     async def abort_transfer(self, key: StreamKey, reason: str) -> None:
         print(f"File transfer {key[2]} aborted: {reason}")

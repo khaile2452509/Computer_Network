@@ -13,7 +13,7 @@ FILE_CHUNK_SIZE = 1024
 MAX_FILE_SIZE = 50 * 1024 * 1024
 Address = tuple[str, int]
 Message = dict[str, Any]
-BUFFER_SIZE = 51201
+BUFFER_SIZE = 51200
 CONTROL_STREAM = 0
 CHAT_STREAM = 1
 
@@ -29,7 +29,6 @@ class MessageType(IntEnum):
     FILE_CHUNK = 0x0302
     ACK = 0x0401
     ACK_FILE = 0x0402
-    ERROR = 0x0FFF
 
 class Packet:
     msg_type: MessageType
@@ -96,7 +95,7 @@ def pack_packet(packet: Packet) -> bytes:
                                         packet.rcv_buffer_size)
     return header_has_checksum + packet.payload 
 
-def unpack_packet(datagram: bytes) -> Packet:
+def unpack_packet(datagram: bytes) -> Packet | None:
     if len(datagram) < HEADER_SIZE:
         print(f"Datagram size is too small: {len(datagram)} < {HEADER_SIZE}")
         return

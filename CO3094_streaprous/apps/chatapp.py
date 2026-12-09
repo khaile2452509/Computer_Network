@@ -101,6 +101,8 @@ class WebGateway:
             else:
                 client = CollaborationClient(self.server_address, self.download_dir)
                 self.call(client.connect(username, token))
+                if client.session_id is None:
+                    return reply(401, {"error": "Login failed"})
                 self.client = client
                 self.credentials = (username, token)
                 self.history = []

@@ -10,8 +10,7 @@ import time
 from buffers import ReceiverBuffer, SenderBuffer
 from control import CubicController, FlowController
 from protocol import (
-    Address, HEADER_SIZE, MAX_PAYLOAD_SIZE, BUFFER_SIZE, MessageType, Packet,
-    decode_stream_payload, encode_stream_payload, pack_packet, unpack_packet,
+    Address, MAX_PAYLOAD_SIZE, BUFFER_SIZE, MessageType, Packet, pack_packet, unpack_packet,
 )
 from security import PayloadCipher
 
@@ -20,7 +19,6 @@ DeliveryHandler = Callable[[Packet, int, bytes, Address], Awaitable[None]]
 
 WINDOW_SIZE = 256
 STREAM_CAPACITY = BUFFER_SIZE
-STREAM_ID_SIZE = 4
 RETRANSMIT_TIMEOUT = 0.5
 MAX_TIMEOUT = 10.0
 TIMER_TICK = 0.005
@@ -47,17 +45,18 @@ class ReliableSender:
         self.failed = False
 
     async def enqueue(self, msg_type: MessageType, data: bytes, eof: bool) -> None:
-        self.raise_if_failed()
+        if self.raise_if_failed():
+            return
         budget = self.transport.fragment_budget()
         fragments = [data[i:i + budget] for i in range(0, len(data), budget)] or [b""]
         if self.next_sequence + len(fragments) > self.capacity:
-            raise ValueError(f"Stream {self.stream_id} is out of sequence numbers")
+            print(f"Stream {self.stream_id} is out of sequence numbers")
+            return
 
         for index, fragment in enumerate(fragments):
-            payload = encode_stream_payload(self.stream_id, fragment)
             is_last = index == len(fragments) - 1
             self.buffer.enqueue(Packet(
-                msg_type, self.session, self.next_sequence, len(payload), 0, payload,
+                msg_type, self.session, self.next_sequence, self.stream_id, len(fragment), 0, fragment,
                 eof=eof and is_last,
             ))
             self.next_sequence += 1
@@ -113,10 +112,7 @@ class ReliableSender:
     async def probe_window(self, now: float) -> None:
         if self.failed or not self.flow.should_send_probe(now):
             return
-        payload = encode_stream_payload(self.stream_id, b"")
-        probe = Packet(
-            MessageType.HEARTBEAT, self.session, self.buffer.base, len(payload), 0, payload,
-        )
+        probe = Packet(MessageType.HEARTBEAT, self.session, self.buffer.base, self.stream_id, 0, 0, b"")
         self.flow.on_probe_sent(now)
         await self.transport.send_packet(probe, self.peer)
 
@@ -130,9 +126,10 @@ class ReliableSender:
             await asyncio.sleep(WAIT_POLL)
         self.raise_if_failed()
 
-    def raise_if_failed(self) -> None:
+    def raise_if_failed(self) -> bool:
         if self.failed:
-            raise ConnectionError(f"Stream {self.stream_id} to {self.peer} failed")
+            print(f"Stream {self.stream_id} to {self.peer} failed")
+        return self.failed
 
 class ReliableReceiver:
     buffer: ReceiverBuffer
@@ -173,8 +170,7 @@ class ReliableReceiver:
     async def send_ack(self, sequence: int) -> None:
         ack = self.flow.make_ack_packet(
             MessageType.ACK, self.session, sequence, sequence,
-            payload=encode_stream_payload(self.stream_id, b""),
-            receiver_buffer=self.buffer,
+            receiver_buffer=self.buffer, stream_id=self.stream_id,
         )
         await self.transport.send_packet(ack, self.peer)
 
@@ -187,11 +183,9 @@ class ReliableReceiver:
     async def advertise_window(self) -> None:
         update = self.flow.make_ack_packet(
             MessageType.HEARTBEAT, self.session, self.highest_sequence, self.highest_sequence,
-            payload=encode_stream_payload(self.stream_id, b""),
-            receiver_buffer=self.buffer,
+            receiver_buffer=self.buffer, stream_id=self.stream_id,
         )
         await self.transport.send_packet(update, self.peer)
-
 
 class ReliableUDP:
     sock: socket
@@ -238,14 +232,14 @@ class ReliableUDP:
 
     def fragment_budget(self) -> int:
         overhead = self.cipher.encrypted_size(0) if self.cipher else 0
-        return MAX_PAYLOAD_SIZE - STREAM_ID_SIZE - overhead
+        return MAX_PAYLOAD_SIZE - overhead
 
     async def send_packet(self, packet: Packet, peer: Address) -> None:
         payload = packet.payload
         if self.cipher:
             payload = self.cipher.encrypt(payload, associated_data(packet))
         wire_packet = Packet(
-            packet.msg_type, packet.session, packet.sequence, len(payload), 0, payload,
+            packet.msg_type, packet.session, packet.sequence, packet.stream_id, len(payload), 0, payload,
             packet.ack, packet.eof, packet.rcv_buffer_size,
         )
         await asyncio.get_running_loop().sock_sendto(self.sock, pack_packet(wire_packet), peer)
@@ -262,10 +256,7 @@ class ReliableUDP:
             await self.dispatch_packet(packet, peer)
 
     async def dispatch_packet(self, packet: Packet, peer: Address) -> None:
-        decoded = decode_stream_payload(packet.payload)
-        if decoded is None:
-            return
-        stream_id, fragment = decoded
+        stream_id, fragment = packet.stream_id, packet.payload
         key = (peer, packet.session, stream_id)
         now = time.monotonic()
         sender = self.senders.get(key)
@@ -296,7 +287,7 @@ class ReliableUDP:
             await asyncio.sleep(TIMER_TICK)
 
     async def release_stream(self, key: StreamKey) -> None:
-        sender = self.senders.pop(key, None)
+        self.senders.pop(key, None)
         self.receivers.pop(key, None)
 
     async def release_session(self, peer: Address, session: int) -> None:
@@ -314,7 +305,6 @@ class ReliableUDP:
         self.tasks = []
         self.sock.close()
 
-
 class MessageAssembler:
     def __init__(self) -> None:
         self.parts: dict[StreamKey, bytes] = {}
@@ -326,17 +316,11 @@ class MessageAssembler:
         self.parts[key] = data
         return None
 
-
 class DiscardWriter(io.BytesIO):
     def write(self, data) -> int:
         return len(data)
 
-
-def packet_size(packet: Packet) -> int:
-    return HEADER_SIZE + len(packet.payload)
-
-
 def associated_data(packet: Packet) -> bytes:
     return struct.pack(
-        "!HBBII", packet.msg_type, packet.ack, packet.eof, packet.session, packet.sequence,
+        "!HBBIII", packet.msg_type, packet.ack, packet.eof, packet.session, packet.sequence, packet.stream_id,
     )
