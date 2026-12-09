@@ -6,8 +6,8 @@ import json
 import struct
 
 MAX_DATAGRAM_SIZE = 1200
-HEADER_FORMAT = "!HBBIIHHH"
-HEADER_SIZE = 18
+HEADER_FORMAT = "!HBBIIIHHH"
+HEADER_SIZE = 22
 MAX_PAYLOAD_SIZE = 1100
 FILE_CHUNK_SIZE = 1024
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -37,12 +37,13 @@ class Packet:
     eof: bool
     session: int
     sequence: int
+    stream_id: int
     length: int
     checksum: int
     rcv_buffer_size: int
     payload: bytes
     def __init__(
-        self, msg_type: MessageType, session: int, sequence: int, length: int, checksum: int,
+        self, msg_type: MessageType, session: int, sequence: int, stream_id: int, length: int, checksum: int,
         payload: bytes, ack: bool = False, eof: bool = False, rcv_buffer_size: int = 0,
     ) -> None:
         if not isinstance(msg_type, MessageType):
@@ -53,6 +54,9 @@ class Packet:
             return
         if not 0 <= sequence <= 0xFFFFFFFF:
             print (f"Sequence number out of range: {sequence}")
+            return
+        if not 0 <= stream_id <= 0xFFFFFFFF:
+            print (f"Stream ID out of range: {stream_id}")
             return
         if not 0 <= length <= 0xFFFF:
             print (f"Length out of range: {length}")
@@ -68,6 +72,7 @@ class Packet:
         self.eof = eof
         self.session = session
         self.sequence = sequence
+        self.stream_id = stream_id
         self.length = length
         self.checksum = checksum
         self.rcv_buffer_size = rcv_buffer_size
@@ -82,11 +87,13 @@ def pack_packet(packet: Packet) -> bytes:
         return b""  
     header = struct.Struct(HEADER_FORMAT)
     header_no_checksum = header.pack(packet.msg_type, packet.ack, packet.eof, packet.session,
-                                    packet.sequence, packet.length, packet.checksum, packet.rcv_buffer_size)
+                                    packet.sequence, packet.stream_id, packet.length, packet.checksum,
+                                    packet.rcv_buffer_size)
     packet_no_checksum = header_no_checksum + packet.payload
     checksum = calculate_checksum(packet_no_checksum)
     header_has_checksum = header.pack(packet.msg_type, packet.ack, packet.eof, packet.session,
-                                        packet.sequence, packet.length, checksum, packet.rcv_buffer_size)
+                                        packet.sequence, packet.stream_id, packet.length, checksum,
+                                        packet.rcv_buffer_size)
     return header_has_checksum + packet.payload 
 
 def unpack_packet(datagram: bytes) -> Packet:
@@ -97,14 +104,14 @@ def unpack_packet(datagram: bytes) -> Packet:
         print(f"Datagram size exceeds limit: {len(datagram)} > {MAX_DATAGRAM_SIZE}")
         return
     header = struct.Struct(HEADER_FORMAT)
-    msg_type, ack, eof, session, sequence, length, checksum, rcv_buffer_size = header.unpack(datagram[:HEADER_SIZE])
+    msg_type, ack, eof, session, sequence, stream_id, length, checksum, rcv_buffer_size = header.unpack(datagram[:HEADER_SIZE])
     zerofying_checksum = bytearray(datagram)
-    zerofying_checksum[14:16] = b"\x00\x00"
+    zerofying_checksum[18:20] = b"\x00\x00"
     if calculate_checksum(bytes(zerofying_checksum)) != checksum:
         print("Malformed packet!")
         return 
     payload = datagram[HEADER_SIZE:]
-    return Packet(MessageType(msg_type), session, sequence, length, checksum, payload, ack, eof, rcv_buffer_size)
+    return Packet(MessageType(msg_type), session, sequence, stream_id, length, checksum, payload, ack, eof, rcv_buffer_size)
 
 
 def calculate_checksum(data: bytes) -> int:
@@ -133,26 +140,3 @@ def decode_message(msg_type: MessageType, payload: bytes) -> Message:
         return
     fields = json.loads(payload.decode("utf-8"))
     return fields
-
-
-def encode_stream_payload(stream_id: int, fragment: bytes) -> bytes:
-    if not 0 <= stream_id <= 0xFFFFFFFF:
-        print(f"Stream ID out of range: {stream_id}")
-        return b""
-    if 4 + len(fragment) > MAX_PAYLOAD_SIZE:
-        print(f"Payload size exceeds limit: {len(fragment)} > {MAX_PAYLOAD_SIZE}")
-        return b""
-    return struct.pack("!I", stream_id) + fragment
-
-
-def decode_stream_payload(payload: bytes) -> tuple[int, bytes]:
-    if len(payload) < 4:
-        print(f"Payload size is too small: {len(payload)} < 4")
-        return
-    stream_id = struct.unpack("!I", payload[:4])[0]
-    fragment = payload[4:]
-    if len(fragment) > MAX_PAYLOAD_SIZE:
-        print(f"Payload size exceeds limit: {len(fragment)} > {MAX_PAYLOAD_SIZE}")
-        return
-    return stream_id, fragment
-

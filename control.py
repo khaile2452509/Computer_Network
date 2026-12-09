@@ -45,11 +45,13 @@ class FlowController:
         ack_seq: int = 0,
         payload: bytes = b"",
         receiver_buffer: ReceiverBuffer | None = None,
+        stream_id: int = 0,
     ) -> Packet:
         return Packet(
             msg_type=msg_type,
             session=session_id,
             sequence=sequence,
+            stream_id=stream_id,
             length=len(payload),
             checksum=0,
             payload=payload,
