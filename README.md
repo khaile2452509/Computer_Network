@@ -9,20 +9,21 @@ pip install -r requirements.txt
 
 ## Chạy với giao diện web
 
-Gateway dùng raw socket nên cần `sudo`. Nó phải chạy trên IP của một card mạng thật, không
-dùng `127.0.0.1` vì framework từ chối loopback. Xem IP bằng `ip -br addr`.
+Webapp chạy trên framework của thầy, dùng raw socket nên cần `sudo`. Nó phải chạy trên IP của
+một card mạng thật, không dùng `127.0.0.1` vì framework từ chối loopback. Xem IP bằng `ip -br addr`.
 
-Mở 3 terminal trong thư mục `assignment_1`, thay `192.168.1.7` bằng IP của máy:
+Mở 3 terminal, thay `192.168.1.7` bằng IP của máy:
 
 ```bash
 python3 server.py --port 9000
-sudo env "PYTHONPATH=$PYTHONPATH" "$(command -v python3)" ui.py --http-ip 192.168.1.8 --http-port 8001
-sudo env "PYTHONPATH=$PYTHONPATH" "$(command -v python3)" ui.py --http-ip 192.168.1.8 --http-port 8002
+cd CO3094_streaprous
+sudo python3 start_chatapp.py --server-ip 192.168.1.7 --server-port 8001
+sudo python3 start_chatapp.py --server-ip 192.168.1.7 --server-port 8002
 ```
 
 Mở `http://192.168.1.7:8001/chat.html` và `http://192.168.1.7:8002/chat.html`, đăng nhập
 mỗi trang bằng một tài khoản, rồi nhập đường dẫn file trên máy để gửi. File nhận được lưu ở
-`downloads/<cổng>/`. Nếu `server.py` ở máy khác, thêm `--server-host <IP server>` cho gateway.
+`downloads/<cổng>/`. Nếu `server.py` (tracker) ở máy khác, thêm `--chat-host <IP tracker>`.
 
 
 ## Chạy bằng dòng lệnh
@@ -62,8 +63,9 @@ Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`,
 | `security.py` | Mã hóa AES-GCM, kiểm tra đăng nhập |
 | `server.py` | Phiên đăng nhập, định tuyến chat, chuyển tiếp file |
 | `client.py` | API của client và vòng lặp lệnh |
-| `ui.py` | Gateway web: route HTTP, gọi `CollaborationClient`, chặn RST, hạ quyền |
-| `CO3094_streaprous/` | Framework của thầy: không sửa dòng nào, chỉ thêm hàm mới cho gateway và trang `www/chat.html` |
+| `CO3094_streaprous/apps/chatapp.py` | API web của chat (`/api/login`, `/api/state`…), gọi `CollaborationClient` |
+| `CO3094_streaprous/start_chatapp.py` | Chạy webapp chat, giống `start_sampleapp.py` |
+| `CO3094_streaprous/` | Framework của thầy: điền các TODO, thêm hàm mới cho gateway, app chat và trang `www/chat.html` |
 
 
 

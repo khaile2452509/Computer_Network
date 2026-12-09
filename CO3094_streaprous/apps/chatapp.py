@@ -1,33 +1,17 @@
 from __future__ import annotations
 
-import argparse
 import asyncio
-import atexit
 import hmac
 from http.cookies import CookieError, SimpleCookie
 import json
 import os
 from pathlib import Path
 import secrets
-import shutil
-import signal
-import subprocess
-import sys
 import threading
 import time
-import types
 
 from client import CollaborationClient
-from log_file import start_log_file
-sys.path.insert(0, str(Path(__file__).resolve().parent / "CO3094_streaprous"))
-try:
-    import netifaces
-except ImportError:
-    sys.modules["netifaces"] = types.ModuleType("netifaces")
-
 from daemon import StreapRous
-from daemon.backend import run_backend_reliable
-from streaprous_socket.streaprous_raw_connection import create_raw_socket
 
 CALL_TIMEOUT = 15.0
 BROWSER_TIMEOUT = 90.0
@@ -58,11 +42,15 @@ class WebGateway:
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
         self.app = StreapRous()
-        self.app.route("/api/login", methods=["POST"])(self.handle(self.login, auth=False))
-        self.app.route("/api/logout", methods=["POST"])(self.handle(self.logout))
-        self.app.route("/api/state", methods=["GET"])(self.handle(self.state))
-        self.app.route("/api/message", methods=["POST"])(self.handle(self.send_message))
-        self.app.route("/api/send-file", methods=["POST"])(self.handle(self.send_file))
+        self.channels = ["general"]
+        self.app.route("/login", methods=["POST"])(self.handle(self.login, auth=False))
+        self.app.route("/logout", methods=["POST"])(self.handle(self.logout))
+        self.app.route("/get-list", methods=["GET"])(self.handle(self.state))
+        self.app.route("/add-list", methods=["POST"])(self.handle(self.add_list))
+        self.app.route("/connect-peer", methods=["POST"])(self.handle(self.connect_peer))
+        self.app.route("/send-peer", methods=["POST"])(self.handle(self.send_peer))
+        self.app.route("/broadcast-peer", methods=["POST"])(self.handle(self.broadcast_peer))
+        self.app.route("/send-file", methods=["POST"])(self.handle(self.send_file))
 
         self.last_poll = time.monotonic()
         self.away = False
@@ -116,6 +104,7 @@ class WebGateway:
                 self.client = client
                 self.credentials = (username, token)
                 self.history = []
+                self.channels = ["general"]
                 self.delivered_count = 0
                 self.transfers = []
                 self.away = False
@@ -165,7 +154,8 @@ class WebGateway:
         return {
             "username": self.client.username,
             "users": self.client.active_users,
-            "messages": self.history[-MAX_HISTORY:],
+            "channels": self.channels,
+            "messages": [m for m in self.history if m["channel"] in self.channels][-MAX_HISTORY:],
             "errors": self.client.errors[-5:],
             "transfers": self.transfers[-20:],
             "progress": self.client.files.progress(),
@@ -176,19 +166,51 @@ class WebGateway:
     def sync_history(self) -> None:
         new_messages = self.client.messages[self.delivered_count:]
         self.delivered_count += len(new_messages)
-        self.history.extend(new_messages)
+        for message in new_messages:
+            self.record(dict(message))
 
-    def send_message(self, fields: dict) -> tuple:
-        text, receiver = fields["text"], fields.get("receiver") or "ALL"
-        if not isinstance(text, str) or not isinstance(receiver, str) or not text:
-            raise ValueError("text and receiver must be non-empty text")
-        self.call(self.post_message(text, receiver))
+    def record(self, message: dict) -> None:
+        if message["Receiver"] == "ALL":
+            message["channel"] = message.get("Channel") or "general"
+        else:
+            other = message["Receiver"] if message["Sender"] == self.client.username else message["Sender"]
+            message["channel"] = "@" + other
+            if message["channel"] not in self.channels:
+                self.channels.append(message["channel"])
+        self.history.append(message)
+
+    def add_list(self, fields: dict) -> tuple:
+        channel = fields["channel"]
+        if not isinstance(channel, str) or not 0 < len(channel) <= 32 or channel.startswith("@"):
+            raise ValueError("channel must be 1-32 characters and not start with @")
+        if channel not in self.channels:
+            self.channels.append(channel)
+        return reply(200, {"channels": self.channels})
+
+    def connect_peer(self, fields: dict) -> tuple:
+        peer = fields["peer"]
+        if peer not in self.client.peers or peer == self.client.username:
+            raise ValueError(f"{peer} is not an online peer")
+        if "@" + peer not in self.channels:
+            self.channels.append("@" + peer)
+        return reply(200, {"channel": "@" + peer, "address": "%s:%d" % self.client.peers[peer]})
+
+    def send_peer(self, fields: dict) -> tuple:
+        return self.post(fields["text"], fields["peer"], "")
+
+    def broadcast_peer(self, fields: dict) -> tuple:
+        return self.post(fields["text"], "ALL", fields.get("channel") or "general")
+
+    def post(self, text, receiver, channel) -> tuple:
+        if not isinstance(text, str) or not isinstance(receiver, str) or not isinstance(channel, str) or not text:
+            raise ValueError("text, peer and channel must be text")
+        self.call(self.post_message(text, receiver, channel))
         return reply(200, {"status": "OK"})
 
-    async def post_message(self, text: str, receiver: str) -> None:
-        await self.client.send_message(text, receiver)
+    async def post_message(self, text: str, receiver: str, channel: str) -> None:
+        await self.client.send_message(text, receiver, channel)
         self.sync_history()
-        self.history.append({"Sender": self.client.username, "Receiver": receiver, "Text": text})
+        self.record({"Sender": self.client.username, "Receiver": receiver, "Channel": channel, "Text": text})
 
     def send_file(self, fields: dict) -> tuple:
         path, receiver = Path(fields["path"]), fields["receiver"]
@@ -212,88 +234,8 @@ class WebGateway:
             self.call(self.client.disconnect())
 
 
-class RstBlocker:
-    def __init__(self, port: int) -> None:
-        self.port = port
-        self.table = f"rudp_gateway_{port}"
-        self.nft = shutil.which("nft")
-        self.iptables = shutil.which("iptables")
-        self.iptables_rule = ["OUTPUT", "-p", "tcp", "--sport", str(port),
-                              "--tcp-flags", "RST", "RST", "-j", "DROP"]
-
-    def enable(self) -> None:
-        if self.nft:
-            subprocess.run([self.nft, "add", "table", "inet", self.table], check=True)
-            subprocess.run([self.nft, "add", "chain", "inet", self.table, "output",
-                            "{ type filter hook output priority 0 ; }"], check=True)
-            subprocess.run([self.nft, "add", "rule", "inet", self.table, "output", "tcp", "sport",
-                            str(self.port), "tcp", "flags", "&", "rst", "==", "rst", "drop"], check=True)
-        elif self.iptables:
-            subprocess.run([self.iptables, "-A", *self.iptables_rule], check=True)
-        else:
-            sys.exit("Need nft or iptables to block kernel RST packets")
-
-    def disable(self) -> None:
-        if self.nft:
-            subprocess.run([self.nft, "delete", "table", "inet", self.table], check=False)
-        elif self.iptables:
-            subprocess.run([self.iptables, "-D", *self.iptables_rule], check=False)
-
-
-def drop_privileges() -> None:
-    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-    if uid is None or gid is None:
-        print("Warning: SUDO_UID is not set, so the gateway keeps running as root")
-        return
-    os.setgroups([])
-    os.setegid(int(gid))
-    os.seteuid(int(uid))
-
-
-def restore_privileges() -> None:
-    if os.geteuid() != 0:
-        os.seteuid(0)
-        os.setegid(0)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Web gateway for the Reliable UDP chat")
-    parser.add_argument("--http-ip", required=True, help="IP of a real interface, not 127.0.0.1")
-    parser.add_argument("--http-port", type=int, default=8001)
-    parser.add_argument("--server-host", default="127.0.0.1", help="host of server.py")
-    parser.add_argument("--server-port", type=int, default=9000)
-    parser.add_argument("--downloads", type=Path, default=None)
-    args = parser.parse_args()
-
-    if args.http_ip.startswith("127.") or args.http_ip == "0.0.0.0":
-        sys.exit("--http-ip must be the IP of a real interface: the raw backend refuses loopback")
-    if os.geteuid() != 0:
-        sys.exit("Raw sockets need root. Run this gateway with sudo.")
-
-    download_dir = (args.downloads or Path("downloads") / str(args.http_port)).resolve()
-
-    blocker = RstBlocker(args.http_port)
-    blocker.enable()
-    def cleanup() -> None:
-        restore_privileges()
-        blocker.disable()
-    atexit.register(cleanup)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-
-    raw_socket = create_raw_socket()
-    drop_privileges()
-    start_log_file(f"gateway_{args.http_port}")
+def create_chatapp(ip, port, server_address, download_dir):
     download_dir.mkdir(parents=True, exist_ok=True)
-
-    gateway = WebGateway((args.server_host, args.server_port), download_dir, args.http_port)
-    print(f"Open http://{args.http_ip}:{args.http_port}/chat.html")
-    try:
-        run_backend_reliable(args.http_ip, args.http_port, gateway.app.routes, raw_socket)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        gateway.shutdown()
-
-
-if __name__ == "__main__":
-    main()
+    gateway = WebGateway(server_address, download_dir, port)
+    gateway.app.prepare_address(ip, port)
+    gateway.app.run()

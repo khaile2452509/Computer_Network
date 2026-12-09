@@ -189,29 +189,25 @@ class HttpAdapter:
         
         # Handle request hook
         if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
+            result = req.hook(headers=req.headers, body=req.body)
+            if inspect.iscoroutine(result):
+                result = asyncio.run(result)
+            response = resp.build_hook_response(result)
         else:
             # Build response - returns bytes
             response = resp.build_response(req)
-        
+
         # Send response using streaprous raw connection
         response = response if isinstance(response, bytes) else response.encode("utf-8")
         print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
-        
+        run_conn_send_all(raw_socket, conn_info, response)
+
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time
         time.sleep(5.0)
-        
+
         # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
+        close_connection_graceful(raw_socket, conn_info)
 
     def handle_client_raw_reliable(self, raw_socket, conn_info, routes):
         """

@@ -3,7 +3,6 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import Any
 import json
-import random
 import struct
 
 MAX_DATAGRAM_SIZE = 1200
@@ -156,3 +155,4 @@ def decode_stream_payload(payload: bytes) -> tuple[int, bytes]:
         print(f"Payload size exceeds limit: {len(fragment)} > {MAX_PAYLOAD_SIZE}")
         return
     return stream_id, fragment
+

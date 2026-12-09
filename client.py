@@ -23,26 +23,22 @@ SERVER_TIMEOUT = 30.0
 
 
 class CollaborationClient:
-    transport: ReliableUDP
-    files: FileTransferManager
-    session_id: int | None
-    username: str
-    active_users: list[str]
+    """A peer: logs in to the tracker, then chats and sends files directly to other peers."""
 
     def __init__(self, server_address: Address, download_dir: Path, key: bytes | None = None) -> None:
         host, port = server_address
         self.server_address = (socket.gethostbyname(host), port)
         self.download_dir = download_dir
         self.key = key or load_key()
-        self.session_id = None
+        self.session_id: int | None = None
         self.username = ""
-        self.active_users = []
+        self.active_users: list[str] = []
+        self.peers: dict[str, Address] = {}
         self.messages: list[Message] = []
         self.errors: list[Message] = []
         self.next_msg_id = 0
         self.last_server_seen = 0.0
         self.assembler = MessageAssembler()
-        self.auth_waiter: asyncio.Future | None = None
         self.heartbeat_task: asyncio.Task | None = None
 
     async def connect(self, username: str, token: str) -> None:
@@ -55,12 +51,11 @@ class CollaborationClient:
         payload = encode_message(MessageType.AUTH, {"Username": username, "Token": token})
         await self.transport.send(self.server_address, 0, CONTROL_STREAM, MessageType.AUTH, payload)
 
-        try:
-            fields = await asyncio.wait_for(self.auth_waiter, AUTH_TIMEOUT)
-        except asyncio.TimeoutError:
+        done, _ = await asyncio.wait({self.auth_waiter}, timeout=AUTH_TIMEOUT)
+        if not done:
             await self.transport.close()
-            raise ConnectionError(f"No AUTH_ACK from server {self.server_address}") from None
-
+            raise ConnectionError(f"No AUTH_ACK from server {self.server_address}")
+        fields = self.auth_waiter.result()
         if fields["Status"] != "OK":
             await self.transport.close()
             raise PermissionError(f"Login failed: {fields['Status']}")
@@ -69,59 +64,81 @@ class CollaborationClient:
         self.last_server_seen = time.monotonic()
         self.heartbeat_task = asyncio.create_task(self.heartbeat_loop())
 
-    async def send_message(self, text: str, receiver: str = "ALL") -> None:
+    async def send_message(self, text: str, receiver: str = "ALL", channel: str = "general") -> None:
+        """Send straight to the receiver, or to every peer for ALL. The tracker never sees it."""
         session_id = self.require_session()
         self.next_msg_id += 1
         payload = encode_message(MessageType.MSG, {
-            "Msg_ID": self.next_msg_id, "Sender": self.username, "Receiver": receiver, "Text": text,
+            "Msg_ID": self.next_msg_id, "Sender": self.username, "Receiver": receiver,
+            "Channel": channel, "Text": text,
         })
-        if payload is None:
+        if not payload:
             raise ValueError("Message is too long")
-        await self.transport.send(self.server_address, session_id, CHAT_STREAM, MessageType.MSG, payload)
+
+        if receiver == "ALL":
+            targets = [address for name, address in self.peers.items() if name != self.username]
+        elif receiver in self.peers:
+            targets = [self.peers[receiver]]
+        else:
+            self.errors.append({"Error_Code": "USER_NOT_FOUND", "Message": f"{receiver} is not online"})
+            print(f"Error USER_NOT_FOUND: {receiver} is not online")
+            return
+        for address in targets:
+            await self.transport.send(address, session_id, CHAT_STREAM, MessageType.MSG, payload)
 
     async def send_file(self, path: Path, receiver: str) -> None:
         session_id = self.require_session()
-        await self.files.send_file(self.server_address, session_id, path, self.username, receiver)
+        if receiver not in self.peers:
+            raise ValueError(f"{receiver} is not online")
+        await self.files.send_file(self.peers[receiver], session_id, path, self.username, receiver)
 
     def require_session(self) -> int:
         if self.session_id is None:
             raise ConnectionError("Not connected")
         return self.session_id
 
-    async def handle_delivery(
-        self, packet: Packet, stream_id: int, data: bytes, peer: Address,
-    ) -> None:
-        if peer != self.server_address:
-            return
-        self.last_server_seen = time.monotonic()
+    async def handle_delivery(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
+        if peer == self.server_address:
+            self.last_server_seen = time.monotonic()
+            await self.handle_tracker_packet(packet, stream_id, data, peer)
+        elif peer in self.peers.values():
+            await self.handle_peer_packet(packet, stream_id, data, peer)
 
+    async def handle_tracker_packet(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
+        fields = self.decode(packet, stream_id, data, peer)
+        if fields is None:
+            return
+        if packet.msg_type == MessageType.AUTH_ACK and not self.auth_waiter.done():
+            self.auth_waiter.set_result(fields)
+        elif packet.msg_type == MessageType.USER_LIST:
+            self.active_users = fields["Users"]
+            peers = {name: tuple(address) for name, address in fields["Peers"].items()}
+            for gone in set(self.peers.values()) - set(peers.values()):
+                await self.transport.release_session(gone, self.session_id)
+            self.peers = peers
+
+    async def handle_peer_packet(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
         if packet.msg_type == MessageType.FILE_CHUNK:
             await self.files.handle_chunk(peer, packet, stream_id, data)
             return
-
-        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
-        if whole is None:
-            return
-        fields = decode_message(packet.msg_type, whole)
+        fields = self.decode(packet, stream_id, data, peer)
         if fields is None:
             return
 
-        if packet.msg_type == MessageType.AUTH_ACK:
-            if self.auth_waiter is not None and not self.auth_waiter.done():
-                self.auth_waiter.set_result(fields)
-        elif packet.msg_type == MessageType.USER_LIST:
-            self.active_users = fields["Users"]
+        if packet.msg_type == MessageType.ACK_FILE:
+            await self.files.handle_file_ack((peer, packet.session, stream_id), fields)
+        elif self.peers.get(fields.get("Sender")) != peer:
+            return  # Sender name does not match the address the tracker registered for it.
         elif packet.msg_type == MessageType.MSG:
             self.messages.append(fields)
             label = "private" if fields["Receiver"] != "ALL" else "all"
             print(f"[{label}] {fields['Sender']}: {fields['Text']}")
         elif packet.msg_type == MessageType.FILE:
             await self.files.handle_metadata(peer, packet.session, fields)
-        elif packet.msg_type == MessageType.ACK_FILE:
-            await self.files.handle_file_ack((peer, packet.session, stream_id), fields)
-        elif packet.msg_type == MessageType.ERROR:
-            self.errors.append(fields)
-            print(f"Server error {fields['Error_Code']}: {fields['Message']}")
+
+    def decode(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> Message | None:
+        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
+        return None if whole is None else decode_message(packet.msg_type, whole)
 
     async def set_presence(self, online: bool) -> None:
         payload = encode_message(MessageType.PRESENCE, {"Online": online})

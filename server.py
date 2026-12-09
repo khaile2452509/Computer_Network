@@ -2,22 +2,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import random
 import time
 
 from log_file import start_log_file
-from protocol import (
-    Address, CHAT_STREAM, CONTROL_STREAM, Message, MessageType, Packet, decode_message,
-    encode_message,
-)
-from reliable_udp import MessageAssembler, ReliableUDP, StreamKey
+from protocol import Address, CONTROL_STREAM, Message, MessageType, Packet, decode_message, encode_message
+from reliable_udp import MessageAssembler, ReliableUDP
 from security import PayloadCipher, load_key, verify_token
 
 MAX_CLIENTS = 20
 SESSION_TIMEOUT = 30.0
 EXPIRE_INTERVAL = 1.0
-STREAM_RETENTION = 30.0
+FAILED_LOGIN_RETENTION = 30.0
 
 
 @dataclass
@@ -26,45 +23,34 @@ class UserSession:
     session_id: int
     address: Address
     last_seen: float
-    seen_messages: set = field(default_factory=set)
 
 
-class CollaborationServer:
-    transport: ReliableUDP
-    sessions: dict[int, UserSession]
-    users: dict[str, int]
+class TrackerServer:
+    """Tracker: logs peers in and tells everyone who is online and at which IP:port."""
 
     def __init__(self, host: str, port: int, key: bytes | None = None) -> None:
-        cipher = PayloadCipher(key or load_key())
-        self.transport = ReliableUDP((host, port), cipher, self.handle_delivery)
-        self.sessions = {}
-        self.users = {}
+        self.transport = ReliableUDP((host, port), PayloadCipher(key or load_key()), self.handle_delivery)
+        self.sessions: dict[int, UserSession] = {}
+        self.users: dict[str, int] = {}
         self.away: set[str] = set()
         self.assembler = MessageAssembler()
-        self.routes: dict[tuple[int, int], int] = {}
-        self.finished_streams: dict[StreamKey, float] = {}
         self.failed_logins: dict[Address, float] = {}
         self.expire_task: asyncio.Task | None = None
-
-    @property
-    def address(self) -> Address:
-        return self.transport.local_address
 
     async def start(self) -> None:
         await self.transport.start()
         self.expire_task = asyncio.create_task(self.expire_sessions())
-        print(f"Server listening on {self.address}")
+        print(f"Tracker listening on {self.transport.local_address}")
 
-    async def handle_delivery(
-        self, packet: Packet, stream_id: int, data: bytes, peer: Address,
-    ) -> None:
-        msg_type = packet.msg_type
+    async def handle_delivery(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> None:
+        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
+        if whole is None:
+            return
+        fields = decode_message(packet.msg_type, whole)
 
         if packet.session == 0:
-            if msg_type == MessageType.AUTH:
-                fields = self.decode(packet, stream_id, data, peer)
-                if fields is not None:
-                    await self.handle_auth(peer, fields)
+            if packet.msg_type == MessageType.AUTH:
+                await self.handle_auth(peer, fields)
             return
 
         session = self.sessions.get(packet.session)
@@ -73,38 +59,24 @@ class CollaborationServer:
             return
         session.last_seen = time.monotonic()
 
-        if msg_type in (MessageType.FILE_CHUNK, MessageType.ACK_FILE):
-            await self.relay_file(packet, stream_id, data, peer)
-            return
-
-        fields = self.decode(packet, stream_id, data, peer)
-        if fields is None:
-            return
-        if msg_type == MessageType.MSG:
-            await self.route_message(packet.session, fields)
-        elif msg_type == MessageType.FILE:
-            await self.open_file_route(session, stream_id, fields)
-        elif msg_type == MessageType.HEARTBEAT:
-            await self.handle_heartbeat(packet.session, fields)
-        elif msg_type == MessageType.LOGOUT:
+        if packet.msg_type == MessageType.HEARTBEAT:
+            await self.send_to(session, MessageType.HEARTBEAT, {"Sender": "server", "Timestamp": time.time()})
+        elif packet.msg_type == MessageType.PRESENCE:
+            if fields["Online"]:
+                self.away.discard(session.username)
+            else:
+                self.away.add(session.username)
+            await self.broadcast_user_list()
+        elif packet.msg_type == MessageType.LOGOUT:
             await self.handle_logout(packet.session)
-        elif msg_type == MessageType.PRESENCE:
-            await self.handle_presence(session, fields)
-
-    def decode(self, packet: Packet, stream_id: int, data: bytes, peer: Address) -> Message | None:
-        whole = self.assembler.add((peer, packet.session, stream_id), data, packet.eof)
-        if whole is None:
-            return None
-        return decode_message(packet.msg_type, whole)
 
     async def handle_auth(self, peer: Address, fields: Message) -> None:
+        """The peer registers with its UDP address: the source of this AUTH packet."""
         username, token = fields["Username"], fields["Token"]
         session_id = 0
         status = "OK"
 
-        if not isinstance(username, str) or not isinstance(token, str) or username == "ALL":
-            status = "INVALID_CREDENTIALS"
-        elif not verify_token(username, token):
+        if not isinstance(username, str) or not isinstance(token, str) or not verify_token(username, token):
             status = "INVALID_CREDENTIALS"
         elif username in self.users:
             existing = self.sessions[self.users[username]]
@@ -141,117 +113,20 @@ class CollaborationServer:
             return
         del self.users[session.username]
         self.away.discard(session.username)
-
-        for route_session, file_id in list(self.routes):
-            if route_session == session_id:
-                await self.end_file_route(session_id, file_id, f"{session.username} disconnected")
-
         await self.transport.release_session(session.address, session_id)
         await self.transport.release_session(session.address, 0)
         print(f"{session.username} logged out")
         await self.broadcast_user_list()
 
-    async def handle_presence(self, session: UserSession, fields: Message) -> None:
-        if fields["Online"]:
-            self.away.discard(session.username)
-        else:
-            self.away.add(session.username)
-        await self.broadcast_user_list()
-
     async def broadcast_user_list(self) -> None:
-        payload = encode_message(
-            MessageType.USER_LIST, {"Users": sorted(set(self.users) - self.away), "Timestamp": time.time()},
-        )
+        """Users: who to show as online. Peers: where to reach every logged-in user, away included."""
+        fields = {
+            "Users": sorted(set(self.users) - self.away),
+            "Peers": {s.username: list(s.address) for s in self.sessions.values()},
+            "Timestamp": time.time(),
+        }
         for session in list(self.sessions.values()):
-            await self.send_to(session, CONTROL_STREAM, MessageType.USER_LIST, payload)
-
-    async def route_message(self, session_id: int, fields: Message) -> None:
-        session = self.sessions[session_id]
-        if fields["Msg_ID"] in session.seen_messages:
-            return
-        session.seen_messages.add(fields["Msg_ID"])
-
-        fields["Sender"] = session.username
-        payload = encode_message(MessageType.MSG, fields)
-        receiver = fields["Receiver"]
-
-        if receiver == "ALL":
-            targets = [s for s in self.sessions.values() if s.session_id != session_id]
-        elif receiver in self.users:
-            targets = [self.sessions[self.users[receiver]]]
-        else:
-            await self.send_error(session.address, session_id, "USER_NOT_FOUND", f"{receiver} is not online")
-            return
-
-        for target in targets:
-            await self.send_to(target, CHAT_STREAM, MessageType.MSG, payload)
-
-    async def open_file_route(self, session: UserSession, file_id: int, fields: Message) -> None:
-        receiver_id = self.users.get(fields["Receiver"])
-        if file_id != fields["File_ID"] or (session.session_id, file_id) in self.routes:
-            return
-
-        error = None
-        if receiver_id is None:
-            error = f"{fields['Receiver']} is not online"
-        elif receiver_id == session.session_id:
-            error = "Cannot send a file to yourself"
-        elif (receiver_id, file_id) in self.routes:
-            error = "File_ID is already in use"
-        if error:
-            await self.send_file_failure(session, file_id, error)
-            return
-
-        self.routes[(session.session_id, file_id)] = receiver_id
-        self.routes[(receiver_id, file_id)] = session.session_id
-        fields["Sender"] = session.username
-        payload = encode_message(MessageType.FILE, fields)
-        await self.send_to(self.sessions[receiver_id], file_id, MessageType.FILE, payload)
-
-    async def relay_file(
-        self, packet: Packet, file_id: int, data: bytes, peer: Address,
-    ) -> None:
-        target_id = self.routes.get((packet.session, file_id))
-        target = self.sessions.get(target_id) if target_id is not None else None
-        if target is None:
-            return
-
-        try:
-            await self.transport.send(
-                target.address, target.session_id, file_id, packet.msg_type, data, eof=packet.eof,
-            )
-        except (ConnectionError, ValueError) as e:
-            await self.end_file_route(packet.session, file_id, f"Relay failed: {e}")
-            return
-
-        if packet.msg_type == MessageType.ACK_FILE and packet.eof:
-            await self.end_file_route(packet.session, file_id)
-
-    async def end_file_route(self, session_id: int, file_id: int, failure: str | None = None) -> None:
-        other_id = self.routes.pop((session_id, file_id), None)
-        if other_id is None:
-            return
-        self.routes.pop((other_id, file_id), None)
-
-        for side_id in (session_id, other_id):
-            session = self.sessions.get(side_id)
-            if session is None:
-                continue
-            self.finished_streams[(session.address, side_id, file_id)] = time.monotonic()
-            if failure:
-                await self.send_file_failure(session, file_id, failure)
-
-    async def send_file_failure(self, session: UserSession, file_id: int, reason: str) -> None:
-        payload = encode_message(
-            MessageType.ACK_FILE, {"File_ID": file_id, "Status": "FAILED", "Reason": reason},
-        )
-        await self.send_to(session, file_id, MessageType.ACK_FILE, payload)
-
-    async def handle_heartbeat(self, session_id: int, fields: Message) -> None:
-        payload = encode_message(
-            MessageType.HEARTBEAT, {"Sender": "server", "Timestamp": time.time()},
-        )
-        await self.send_to(self.sessions[session_id], CONTROL_STREAM, MessageType.HEARTBEAT, payload)
+            await self.send_to(session, MessageType.USER_LIST, fields)
 
     async def expire_sessions(self) -> None:
         while True:
@@ -263,27 +138,17 @@ class CollaborationServer:
                         print(f"{session.username} timed out")
                         await self.handle_logout(session_id)
 
-                for key, finished_at in list(self.finished_streams.items()):
-                    if now - finished_at > STREAM_RETENTION:
-                        del self.finished_streams[key]
-                        await self.transport.release_stream(key)
-
                 for peer, failed_at in list(self.failed_logins.items()):
-                    if now - failed_at > STREAM_RETENTION:
+                    if now - failed_at > FAILED_LOGIN_RETENTION:
                         del self.failed_logins[peer]
                         await self.transport.release_session(peer, 0)
             except Exception as e:
                 print(f"Expiry error: {e}")
 
-    async def send_error(self, peer: Address, session_id: int, code: str, message: str) -> None:
-        payload = encode_message(MessageType.ERROR, {"Error_Code": code, "Message": message})
-        await self.transport.send(peer, session_id, CONTROL_STREAM, MessageType.ERROR, payload)
-
-    async def send_to(
-        self, session: UserSession, stream_id: int, msg_type: MessageType, payload: bytes,
-    ) -> None:
+    async def send_to(self, session: UserSession, msg_type: MessageType, fields: Message) -> None:
+        payload = encode_message(msg_type, fields)
         try:
-            await self.transport.send(session.address, session.session_id, stream_id, msg_type, payload)
+            await self.transport.send(session.address, session.session_id, CONTROL_STREAM, msg_type, payload)
         except (ConnectionError, ValueError) as e:
             print(f"Cannot reach {session.username}: {e}")
 
@@ -291,18 +156,17 @@ class CollaborationServer:
         if self.expire_task:
             self.expire_task.cancel()
             await asyncio.gather(self.expire_task, return_exceptions=True)
-            self.expire_task = None
         await self.transport.close()
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="Reliable UDP collaboration server")
+    parser = argparse.ArgumentParser(description="Tracker server for the P2P chat")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9000)
     args = parser.parse_args()
     start_log_file(f"server_{args.port}")
 
-    server = CollaborationServer(args.host, args.port)
+    server = TrackerServer(args.host, args.port)
     await server.start()
     try:
         await asyncio.Event().wait()
