@@ -127,12 +127,15 @@ class FileTransferManager:
         if key in self.incoming or key in self.completed:
             return
 
-        try:
-            metadata = metadata_from_fields(fields)
-            staging = self.temp_path(file_id).open("wb")
-        except (ValueError, TypeError, OSError) as e:
-            await self.reject_incoming(key, f"Invalid metadata: {e}")
+        error = metadata_error(fields)
+        if error is None and not os.access(self.download_dir, os.W_OK):
+            error = f"Cannot write to {self.download_dir}"
+        if error is not None:
+            await self.reject_incoming(key, f"Invalid metadata: {error}")
             return
+
+        metadata = metadata_from_fields(fields)
+        staging = self.temp_path(file_id).open("wb")
 
         self.incoming[key] = metadata
         self.staging[key] = staging
@@ -283,19 +286,29 @@ def metadata_to_fields(metadata: FileMetadata) -> Message:
     }
 
 
+def metadata_error(fields: Message) -> str | None:
+    missing = [name for name in ("FileName", "Total_size", "Total_Chunk", "CheckSum", "Sender", "Receiver")
+               if name not in fields]
+    if missing:
+        return f"Missing fields: {', '.join(missing)}"
+
+    filename = fields["FileName"]
+    total_size = fields["Total_size"]
+    total_chunks = fields["Total_Chunk"]
+    if (not isinstance(filename, str) or filename in ("", ".", "..")
+            or "/" in filename or "\\" in filename or "\0" in filename):
+        return f"Unsafe file name: {filename!r}"
+    if not isinstance(total_size, int) or not 0 <= total_size <= MAX_FILE_SIZE:
+        return f"Invalid file size: {total_size}"
+    if total_chunks != count_chunks(total_size):
+        return f"Invalid chunk count: {total_chunks}"
+    return None
+
+
 def metadata_from_fields(fields: Message) -> FileMetadata:
     filename = fields["FileName"]
     total_size = fields["Total_size"]
     total_chunks = fields["Total_Chunk"]
-
-    if (not isinstance(filename, str) or filename in ("", ".", "..")
-            or "/" in filename or "\\" in filename or "\0" in filename):
-        raise ValueError(f"Unsafe file name: {filename!r}")
-    if not isinstance(total_size, int) or not 0 <= total_size <= MAX_FILE_SIZE:
-        raise ValueError(f"Invalid file size: {total_size}")
-    if total_chunks != count_chunks(total_size):
-        raise ValueError(f"Invalid chunk count: {total_chunks}")
-
     return FileMetadata(
         file_id=fields["File_ID"],
         filename=filename,

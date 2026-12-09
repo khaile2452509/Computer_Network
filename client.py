@@ -229,11 +229,13 @@ class CollaborationClient:
 
 
 async def run_file_send(client: CollaborationClient, path: Path, receiver: str) -> None:
-    try:
+    if receiver not in client.peers:
+        print(f"Send failed: {receiver} is not online")
+    elif not path.is_file():
+        print(f"Send failed: file not found: {path}")
+    else:
         await client.send_file(path, receiver)
         print(f"Sent {path.name} to {receiver}")
-    except Exception as e:
-        print(f"Send failed: {e}")
 
 
 async def main() -> None:
