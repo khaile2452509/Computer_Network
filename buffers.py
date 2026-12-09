@@ -11,13 +11,11 @@ class SendEntry:
     sent_at: float | None
     deadline: float | None
     retries: int
-    retransmitted: bool
     def __init__(self, packet: Packet) -> None:
         self.packet = packet
         self.sent_at = None
         self.deadline = None
         self.retries = 0
-        self.retransmitted = False
 
 class SenderBuffer:
     window_size: int
@@ -57,10 +55,10 @@ class SenderBuffer:
             self.next_seq += 1
         return available_entries
 
-    def mark_sent(self, sequence: int, now: float, rto: float) -> None:
+    def mark_sent(self, sequence: int, now: float, timeout: float) -> None:
         entry = self.send_buffer[sequence]
         entry.sent_at = now
-        entry.deadline = now + rto
+        entry.deadline = now + timeout
 
     def slide_window(self) -> None:
         self.base += 1

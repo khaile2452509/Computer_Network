@@ -8,7 +8,7 @@ import struct
 import time
 
 from buffers import ReceiverBuffer, SenderBuffer
-from control import CubicController, FlowController, RtoEstimator
+from control import CubicController, FlowController
 from protocol import (
     Address, HEADER_SIZE, MAX_PAYLOAD_SIZE, BUFFER_SIZE, MessageType, Packet,
     decode_stream_payload, encode_stream_payload, pack_packet, unpack_packet,
@@ -21,7 +21,8 @@ DeliveryHandler = Callable[[Packet, int, bytes, Address], Awaitable[None]]
 WINDOW_SIZE = 256
 STREAM_CAPACITY = BUFFER_SIZE
 STREAM_ID_SIZE = 4
-INITIAL_RTO = 1.0
+RETRANSMIT_TIMEOUT = 0.5
+MAX_TIMEOUT = 10.0
 TIMER_TICK = 0.005
 WAIT_POLL = 0.005
 
@@ -30,7 +31,6 @@ class ReliableSender:
     buffer: SenderBuffer
     flow: FlowController
     congestion: CubicController
-    timer: RtoEstimator
 
     def __init__(
         self, transport: ReliableUDP, key: StreamKey, window_size: int,
@@ -43,7 +43,6 @@ class ReliableSender:
         self.buffer = SenderBuffer(window_size, capacity)
         self.flow = FlowController(initial_rwnd=window_size)
         self.congestion = congestion
-        self.timer = RtoEstimator(INITIAL_RTO)
         self.next_sequence = 0
         self.failed = False
 
@@ -70,7 +69,7 @@ class ReliableSender:
 
         to_send = []
         for entry in self.buffer.get_sendable(window):
-            self.buffer.mark_sent(entry.packet.sequence, now, self.timer.rto)
+            self.buffer.mark_sent(entry.packet.sequence, now, RETRANSMIT_TIMEOUT)
             to_send.append(entry.packet)
 
         for packet in to_send:
@@ -85,8 +84,6 @@ class ReliableSender:
             return
         del self.buffer.send_buffer[sequence]
 
-        if not entry.retransmitted:
-            self.timer.observe_rtt(now - entry.sent_at)
         self.congestion.on_ack(now)
 
         if sequence == self.buffer.base:
@@ -106,9 +103,8 @@ class ReliableSender:
         to_send = []
         for entry in expired:
             entry.retries += 1
-            entry.retransmitted = True
-            rto = min(self.timer.rto * 2 ** entry.retries, RtoEstimator.MAX_RTO)
-            self.buffer.mark_sent(entry.packet.sequence, now, rto)
+            timeout = min(RETRANSMIT_TIMEOUT * 2 ** entry.retries, MAX_TIMEOUT)
+            self.buffer.mark_sent(entry.packet.sequence, now, timeout)
             to_send.append(entry.packet)
 
         for packet in to_send:

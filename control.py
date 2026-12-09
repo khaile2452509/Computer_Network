@@ -156,26 +156,3 @@ class CubicController:
             else:
                 target = cubic_target
         return target
-class RtoEstimator:
-    MIN_RTO = 0.2
-    MAX_RTO = 10.0
-    srtt: float | None
-    rttvar: float | None
-    rto: float
-
-    def __init__(self, initial_rto: float) -> None:
-        self.srtt = None
-        self.rttvar = None
-        self.rto = initial_rto
-
-    def observe_rtt(self, sample: float) -> None:
-        if self.srtt is None:
-            self.srtt = sample
-            self.rttvar = sample / 2
-        else:
-            self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - sample)
-            self.srtt = 0.875 * self.srtt + 0.125 * sample
-        self.rto = min(max(self.srtt + 4 * self.rttvar, self.MIN_RTO), self.MAX_RTO)
-
-    def on_timeout(self) -> None:
-        self.rto = min(self.rto * 2, self.MAX_RTO)

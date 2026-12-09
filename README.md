@@ -79,7 +79,7 @@ Tài khoản demo: `alice/alice123`, `bob/bob123`, `carol/carol123`, `user1/pass
 | --- | --- |
 | `protocol.py` | Header, loại message, checksum, mã hóa và giải mã packet |
 | `buffers.py` | Buffer và cửa sổ trượt của bên gửi, bên nhận |
-| `control.py` | Flow control, CUBIC, ước lượng RTO |
+| `control.py` | Flow control, CUBIC |
 | `reliable_udp.py` | Socket UDP, gửi, nhận, ACK, gửi lại |
 | `file_transfer.py` | Metadata, chia chunk, file tạm, kiểm tra khi hoàn tất |
 | `security.py` | Mã hóa AES-GCM, kiểm tra đăng nhập |

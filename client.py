@@ -10,7 +10,6 @@ import socket
 import time
 
 from file_transfer import FileTransferManager
-from log_file import start_log_file
 from protocol import (
     Address, CHAT_STREAM, CONTROL_STREAM, Message, MessageType, Packet, decode_message, encode_message,
 )
@@ -245,7 +244,6 @@ async def main() -> None:
     parser.add_argument("--port", type=int, default=8080, help="proxy port")
     parser.add_argument("--downloads", type=Path, default=Path("downloads"))
     args = parser.parse_args()
-    start_log_file(f"client_{args.username}")
 
     client = CollaborationClient((args.host, args.port), args.downloads / args.username)
     await client.connect(args.username, args.token)
