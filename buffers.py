@@ -21,7 +21,7 @@ class SenderBuffer:
     window_size: int
     total_chunks: int
     base: int
-    next_seq: int
+    sequence: int
     send_buffer: dict[int, SendEntry]
     acked_out_of_order: set[int]
     buffer_size: int
@@ -37,22 +37,22 @@ class SenderBuffer:
         self.window_size = window_size
         self.total_chunks = total_chunks
         self.base = 0
-        self.next_seq = 0
+        self.sequence = 0
         self.send_buffer = {}
         self.acked_out_of_order = set()
         self.buffer_size = BUFFER_SIZE
 
     def enqueue(self, packet: Packet) -> None:
-        self.send_buffer[packet.sequence] = SendEntry(packet=packet)
+        self.send_buffer[packet.sequence] = SendEntry(packet)
 
     def get_sendable(self, effective_window: int) -> list[SendEntry]:
         available_entries = []
-        while self.next_seq >= self.base and self.next_seq < min(self.base + effective_window, self.total_chunks):
-            entry = self.send_buffer.get(self.next_seq)
+        while self.sequence >= self.base and self.sequence < min(self.base + effective_window, self.total_chunks):
+            entry = self.send_buffer.get(self.sequence)
             if entry is None:
                 break
             available_entries.append(entry)
-            self.next_seq += 1
+            self.sequence += 1
         return available_entries
 
     def mark_sent(self, sequence: int, now: float, timeout: float) -> None:
@@ -103,9 +103,9 @@ class ReceiverBuffer:
 
         
     def in_window(self, sequence: int) -> bool:
-        if self.base + self.window_size > self.total_chunks:
+        if (self.base + self.window_size) > self.total_chunks:
             return self.base <= sequence < self.total_chunks
-        return self.base <= sequence < self.base + self.window_size
+        return self.base <= sequence < (self.base + self.window_size)
 
     def is_duplicate(self, sequence: int) -> bool:
         left = self.base - self.window_size
@@ -121,7 +121,3 @@ class ReceiverBuffer:
                 self.staging.write(next_payload)
                 self.base += 1
 
-    def available_slots(self) -> int:
-        if self.size - len(self.recv_buffer) > 65535:
-            return 65535
-        return self.size - len(self.recv_buffer)

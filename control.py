@@ -3,29 +3,20 @@ from __future__ import annotations
 
 import os
 import time
-from typing import TYPE_CHECKING
-
 from protocol import BUFFER_SIZE, MessageType, Packet
-
-if TYPE_CHECKING:
-    from buffers import ReceiverBuffer
+from buffers import ReceiverBuffer
 
 MAX_RWND = 65535
+PROBE_INTERVAL = 2.0
 
-
-def _clamp_rwnd(value: int) -> int:
+def clamp_rwnd(value: int) -> int:
     return max(0, min(value, MAX_RWND))
 
 
 class FlowController:
-    """Per-stream receive-window advertisement and zero-window probing."""
-
     peer_rwnd: int
     zero_window_probing: bool
-    base_probe_interval: float
-    probe_interval: float
     probe_deadline: float
-    max_probe_interval: float
     last_ack_seq: int
     receiver_buffer: ReceiverBuffer | None
 
@@ -33,24 +24,18 @@ class FlowController:
         self,
         receiver_buffer: ReceiverBuffer | None = None,
         initial_rwnd: int = BUFFER_SIZE,
-        base_probe_interval: float = 0.5,
-        max_probe_interval: float = 8.0,
     ) -> None:
-        self.peer_rwnd = _clamp_rwnd(initial_rwnd)
+        self.peer_rwnd = clamp_rwnd(initial_rwnd)
         self.zero_window_probing = False
-        self.base_probe_interval = base_probe_interval
-        self.probe_interval = base_probe_interval
         self.probe_deadline = 0.0
-        self.max_probe_interval = max_probe_interval
         self.last_ack_seq = -1
         self.receiver_buffer = receiver_buffer
 
     def get_advertised_window(self, receiver_buffer: ReceiverBuffer | None = None) -> int:
         buf = self.receiver_buffer if receiver_buffer is None else receiver_buffer
         if buf is None:
-            return _clamp_rwnd(BUFFER_SIZE)
-        # Advertise free slots inside the sliding window rather than total_chunks.
-        return _clamp_rwnd(buf.window_size - len(buf.recv_buffer))
+            return clamp_rwnd(BUFFER_SIZE)
+        return clamp_rwnd(buf.window_size - len(buf.recv_buffer))
 
     def make_ack_packet(
         self,
@@ -73,29 +58,22 @@ class FlowController:
             rcv_buffer_size=self.get_advertised_window(receiver_buffer),
         )
 
-    def on_ack_received(self, ack_packet: Packet, now: float | None = None) -> None:
-        # shortcut: ignores ACKs with seq < last_ack_seq; out-of-order reopen waits for probe or higher seq.
+    def on_ack_received(self, ack_packet: Packet, now: float | None) -> None:
         if not ack_packet.ack or ack_packet.sequence < self.last_ack_seq:
             return
 
         current_time = time.monotonic() if now is None else now
         self.last_ack_seq = ack_packet.sequence
-        self.peer_rwnd = _clamp_rwnd(ack_packet.rcv_buffer_size)
+        self.peer_rwnd = clamp_rwnd(ack_packet.rcv_buffer_size)
 
         if self.peer_rwnd > 0:
             self.zero_window_probing = False
             self.probe_deadline = 0.0
-            self.probe_interval = self.base_probe_interval
         elif not self.zero_window_probing:
             self.zero_window_probing = True
-            self.probe_interval = self.base_probe_interval
-            self.probe_deadline = current_time + self.probe_interval
+            self.probe_deadline = current_time + PROBE_INTERVAL
 
-    def get_effective_window(
-        self,
-        configured_window: int = BUFFER_SIZE,
-        cwnd: float | None = None,
-    ) -> int:
+    def get_effective_window(self, configured_window: int = BUFFER_SIZE, cwnd: float | None = None ) -> int:
         if self.peer_rwnd == 0 or configured_window <= 0:
             return 0
         limit = min(configured_window, self.peer_rwnd)
@@ -107,8 +85,7 @@ class FlowController:
         return self.zero_window_probing and now >= self.probe_deadline
 
     def on_probe_sent(self, now: float) -> None:
-        self.probe_deadline = now + self.probe_interval
-        self.probe_interval = min(self.probe_interval * 2.0, self.max_probe_interval)
+        self.probe_deadline = now + PROBE_INTERVAL
     
 class CubicController:
     C = 0.4
@@ -123,6 +100,7 @@ class CubicController:
         self.ssthresh = float('inf')
         self.w_max = 0.0
         self.t_epoch = -1
+
     def on_ack(self, now: float) -> None:
         if self.cwnd < self.ssthresh:
             self.cwnd = self.cwnd + 1.0
