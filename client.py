@@ -165,14 +165,13 @@ class CollaborationClient:
         for address in targets:
             await self.transport.send(address, session_id, CHAT_STREAM, MessageType.MSG, payload)
 
-    async def send_file(self, path: Path, receiver: str) -> None:
+    async def send_file(self, path: Path, receiver: str) -> str | None:
         session_id = self.require_session()
         if session_id is None:
-            return
+            return "Not connected"
         if receiver not in self.peers:
-            print(f"{receiver} is not online")
-            return
-        await self.files.send_file(self.peers[receiver], session_id, path, self.username, receiver)
+            return f"{receiver} is not online"
+        return await self.files.send_file(self.peers[receiver], session_id, path, self.username, receiver)
 
     def require_session(self) -> int | None:
         if self.session_id is None:
@@ -231,8 +230,11 @@ async def run_file_send(client: CollaborationClient, path: Path, receiver: str) 
     elif not path.is_file():
         print(f"Send failed: file not found: {path}")
     else:
-        await client.send_file(path, receiver)
-        print(f"Sent {path.name} to {receiver}")
+        error = await client.send_file(path, receiver)
+        if error is None:
+            print(f"Sent {path.name} to {receiver}")
+        else:
+            print(f"Send failed: {error}")
 
 
 async def main() -> None:

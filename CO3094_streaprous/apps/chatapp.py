@@ -225,8 +225,12 @@ class WebGateway:
     async def run_transfer(self, entry: dict, path: Path, receiver: str) -> None:
         self.transfers.append(entry)
         try:
-            await self.client.send_file(path, receiver)
-            entry["status"] = "DONE"
+            error = await self.client.send_file(path, receiver)
+            if error is None:
+                entry["status"] = "DONE"
+            else:
+                entry["status"] = "FAILED"
+                entry["error"] = error
         except Exception as e:
             entry["status"] = "FAILED"
             entry["error"] = str(e) or type(e).__name__

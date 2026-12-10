@@ -89,10 +89,10 @@ class FileTransferManager:
 
     async def send_file(
         self, peer: Address, session: int, path: Path, sender: str, receiver: str,
-    ) -> None:
+    ) -> str | None:
         metadata = await asyncio.to_thread(self.prepare_metadata, path, sender, receiver)
         if metadata is None:
-            return
+            return "File is larger than 50 MiB"
         file_id = metadata.file_id
         key = (peer, session, file_id)
         self.outgoing[key] = metadata
@@ -101,8 +101,7 @@ class FileTransferManager:
 
         payload = encode_message(MessageType.FILE, metadata_to_fields(metadata))
         if payload is None:
-            print(f"File name is too long: {metadata.filename}")
-            return
+            return "File name is too long"
         await self.transport.send(peer, session, file_id, MessageType.FILE, payload)
 
         stream = self.transport.get_sender(key)
@@ -118,11 +117,12 @@ class FileTransferManager:
             )
 
         await stream.wait_drained()
-        await self.wait_completed(key, COMPLETION_TIMEOUT)
+        error = await self.wait_completed(key, COMPLETION_TIMEOUT)
 
         del self.outgoing[key]
         del self.waiters[key]
         self.completed[key] = time.monotonic()
+        return error
 
     async def handle_metadata(self, peer: Address, session: int, fields: Message) -> None:
         file_id = fields["File_ID"]
@@ -199,10 +199,11 @@ class FileTransferManager:
         if key in self.incoming and fields.get("Status") != "OK":
             await self.abort_transfer(key, str(fields.get("Reason")))
 
-    async def wait_completed(self, key: StreamKey, timeout: float) -> None:
+    async def wait_completed(self, key: StreamKey, timeout: float) -> str | None:
         fields = await asyncio.wait_for(self.waiters[key], timeout)
         if fields.get("Status") != "OK":
-            print(f"Receiver rejected file: {fields.get('Reason')}")
+            return f"Receiver rejected file: {fields.get('Reason')}"
+        return None
 
     async def abort_transfer(self, key: StreamKey, reason: str) -> None:
         print(f"File transfer {key[2]} aborted: {reason}")
