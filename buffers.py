@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 from enum import Enum
-import tempfile
-from typing import IO
 from protocol import Packet, BUFFER_SIZE
 
 
 class SendEntry:
     packet: Packet
-    sent_at: float | None
     deadline: float | None
     retries: int
     def __init__(self, packet: Packet) -> None:
         self.packet = packet
-        self.sent_at = None
         self.deadline = None
         self.retries = 0
 
@@ -57,7 +53,6 @@ class SenderBuffer:
 
     def mark_sent(self, sequence: int, now: float, timeout: float) -> None:
         entry = self.send_buffer[sequence]
-        entry.sent_at = now
         entry.deadline = now + timeout
 
     def slide_window(self) -> None:
@@ -82,7 +77,6 @@ class ReceiverBuffer:
     total_chunks: int
     base: int
     recv_buffer: dict[int, bytes]
-    staging: IO[bytes]
     size: int
     
     def __init__(
@@ -98,7 +92,6 @@ class ReceiverBuffer:
         self.total_chunks = total_chunks
         self.base = 0
         self.recv_buffer = {}
-        self.staging = tempfile.TemporaryFile(mode="w+b")
         self.size = BUFFER_SIZE
 
         
@@ -117,7 +110,6 @@ class ReceiverBuffer:
         if not self.is_duplicate(sequence) and self.in_window(sequence):
             self.recv_buffer[sequence] = payload
             while self.base in self.recv_buffer:
-                next_payload = self.recv_buffer.pop(self.base)
-                self.staging.write(next_payload)
+                self.recv_buffer.pop(self.base)
                 self.base += 1
 

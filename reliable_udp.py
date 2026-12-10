@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-import io
 from socket import AF_INET, SOCK_DGRAM, socket
 import struct
 import time
@@ -45,7 +44,7 @@ class ReliableSender:
         self.failed = False
 
     async def enqueue(self, msg_type: MessageType, data: bytes, eof: bool) -> None:
-        if self.raise_if_failed():
+        if self.failed:
             return
         budget = self.transport.fragment_budget()
         fragments = [data[i:i + budget] for i in range(0, len(data), budget)] or [b""]
@@ -79,7 +78,7 @@ class ReliableSender:
 
         sequence = packet.sequence
         entry = self.buffer.send_buffer.get(sequence)
-        if entry is None or entry.sent_at is None:
+        if entry is None:
             return
         del self.buffer.send_buffer[sequence]
 
@@ -119,17 +118,10 @@ class ReliableSender:
     async def wait_for_space(self) -> None:
         while len(self.buffer.send_buffer) >= self.window_size and not self.failed:
             await asyncio.sleep(WAIT_POLL)
-        self.raise_if_failed()
 
     async def wait_drained(self) -> None:
         while not self.buffer.is_empty() and not self.failed:
             await asyncio.sleep(WAIT_POLL)
-        self.raise_if_failed()
-
-    def raise_if_failed(self) -> bool:
-        if self.failed:
-            print(f"Stream {self.stream_id} to {self.peer} failed")
-        return self.failed
 
 class ReliableReceiver:
     buffer: ReceiverBuffer
@@ -147,9 +139,6 @@ class ReliableReceiver:
         self.pending: dict[int, tuple[Packet, bytes]] = {}
         self.next_delivery = 0
         self.highest_sequence = 0
-
-        self.buffer.staging.close()
-        self.buffer.staging = DiscardWriter()
 
     async def handle_packet(self, packet: Packet, fragment: bytes) -> None:
         sequence = packet.sequence
@@ -315,10 +304,6 @@ class MessageAssembler:
             return data
         self.parts[key] = data
         return None
-
-class DiscardWriter(io.BytesIO):
-    def write(self, data) -> int:
-        return len(data)
 
 def associated_data(packet: Packet) -> bytes:
     return struct.pack(
