@@ -29,6 +29,7 @@ class MessageType(IntEnum):
     FILE_CHUNK = 0x0302
     ACK = 0x0401
     ACK_FILE = 0x0402
+    WINDOW_PROBE = 0x0403
 
 class Packet:
     msg_type: MessageType

@@ -74,7 +74,7 @@ class ReliableSender:
             await self.transport.send_packet(packet, self.peer)
 
     async def handle_ack(self, packet: Packet, now: float) -> None:
-        self.flow.on_ack_received(packet, now)
+        self.flow.on_ack_received(packet)
 
         sequence = packet.sequence
         entry = self.buffer.send_buffer.get(sequence)
@@ -109,10 +109,13 @@ class ReliableSender:
             await self.transport.send_packet(packet, self.peer)
 
     async def probe_window(self, now: float) -> None:
-        if self.failed or not self.flow.should_send_probe(now):
+        waiting = self.buffer.send_buffer.get(self.buffer.sequence)
+        if self.failed or waiting is None or not self.flow.should_send_probe(now):
             return
-        probe = Packet(MessageType.HEARTBEAT, self.session, self.buffer.base, self.stream_id, 0, 0, b"")
-        self.flow.on_probe_sent(now)
+        probe = Packet(
+            MessageType.WINDOW_PROBE, self.session, self.flow.last_ack_seq, self.stream_id,
+            1, 0, waiting.packet.payload[:1],
+        )
         await self.transport.send_packet(probe, self.peer)
 
     async def wait_for_space(self) -> None:
@@ -138,7 +141,6 @@ class ReliableReceiver:
         self.flow = FlowController(receiver_buffer=self.buffer)
         self.pending: dict[int, tuple[Packet, bytes]] = {}
         self.next_delivery = 0
-        self.highest_sequence = 0
 
     async def handle_packet(self, packet: Packet, fragment: bytes) -> None:
         sequence = packet.sequence
@@ -152,7 +154,6 @@ class ReliableReceiver:
 
         self.pending[sequence] = (packet, fragment)
         self.buffer.store(sequence, fragment)
-        self.highest_sequence = max(self.highest_sequence, sequence)
         await self.send_ack(sequence)
         await self.deliver_ready()
 
@@ -168,13 +169,6 @@ class ReliableReceiver:
             packet, fragment = self.pending.pop(self.next_delivery)
             self.next_delivery += 1
             await self.on_delivery(packet, self.stream_id, fragment, self.peer)
-
-    async def advertise_window(self) -> None:
-        update = self.flow.make_ack_packet(
-            MessageType.HEARTBEAT, self.session, self.highest_sequence, self.highest_sequence,
-            receiver_buffer=self.buffer, stream_id=self.stream_id,
-        )
-        await self.transport.send_packet(update, self.peer)
 
 class ReliableUDP:
     sock: socket
@@ -251,12 +245,9 @@ class ReliableUDP:
         sender = self.senders.get(key)
         receiver = self.receivers.get(key)
 
-        if packet.msg_type == MessageType.HEARTBEAT and not fragment:
-            if packet.ack and sender:
-                sender.flow.on_ack_received(packet, now)
-                await sender.send_ready(now)
-            elif not packet.ack and receiver:
-                await receiver.advertise_window()
+        if packet.msg_type == MessageType.WINDOW_PROBE:
+            if receiver:
+                await receiver.send_ack(packet.sequence)
         elif packet.ack:
             if sender:
                 await sender.handle_ack(packet, now)

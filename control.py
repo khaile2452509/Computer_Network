@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import os
-import time
 from protocol import BUFFER_SIZE, MessageType, Packet
 from buffers import ReceiverBuffer
 
 MAX_RWND = 65535
-PROBE_INTERVAL = 2.0
+PROBE_INTERVAL = 1.0
 
 def clamp_rwnd(value: int) -> int:
     return max(0, min(value, MAX_RWND))
@@ -14,7 +13,6 @@ def clamp_rwnd(value: int) -> int:
 
 class FlowController:
     peer_rwnd: int
-    zero_window_probing: bool
     probe_deadline: float
     last_ack_seq: int
     receiver_buffer: ReceiverBuffer | None
@@ -25,7 +23,6 @@ class FlowController:
         initial_rwnd: int = BUFFER_SIZE,
     ) -> None:
         self.peer_rwnd = clamp_rwnd(initial_rwnd)
-        self.zero_window_probing = False
         self.probe_deadline = 0.0
         self.last_ack_seq = -1
         self.receiver_buffer = receiver_buffer
@@ -59,20 +56,14 @@ class FlowController:
             rcv_buffer_size=self.get_advertised_window(receiver_buffer),
         )
 
-    def on_ack_received(self, ack_packet: Packet, now: float | None) -> None:
+    def on_ack_received(self, ack_packet: Packet) -> None:
         if not ack_packet.ack or ack_packet.sequence < self.last_ack_seq:
             return
 
-        current_time = time.monotonic() if now is None else now
         self.last_ack_seq = ack_packet.sequence
         self.peer_rwnd = clamp_rwnd(ack_packet.rcv_buffer_size)
-
         if self.peer_rwnd > 0:
-            self.zero_window_probing = False
             self.probe_deadline = 0.0
-        elif not self.zero_window_probing:
-            self.zero_window_probing = True
-            self.probe_deadline = current_time + PROBE_INTERVAL
 
     def get_effective_window(self, configured_window: int = BUFFER_SIZE, cwnd: float | None = None ) -> int:
         if self.peer_rwnd == 0 or configured_window <= 0:
@@ -83,10 +74,10 @@ class FlowController:
         return max(0, limit)
 
     def should_send_probe(self, now: float) -> bool:
-        return self.zero_window_probing and now >= self.probe_deadline
-
-    def on_probe_sent(self, now: float) -> None:
+        if self.peer_rwnd > 0 or now < self.probe_deadline:
+            return False
         self.probe_deadline = now + PROBE_INTERVAL
+        return True
     
 class CubicController:
     C = 0.4
