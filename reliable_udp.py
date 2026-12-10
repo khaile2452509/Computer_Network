@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from socket import AF_INET, SOCK_DGRAM, socket
 import struct
 import time
@@ -14,7 +13,6 @@ from protocol import (
 from security import PayloadCipher
 
 StreamKey = tuple[Address, int, int]
-DeliveryHandler = Callable[[Packet, int, bytes, Address], Awaitable[None]]
 
 WINDOW_SIZE = 256
 STREAM_CAPACITY = BUFFER_SIZE
@@ -131,7 +129,7 @@ class ReliableReceiver:
 
     def __init__(
         self, transport: ReliableUDP, key: StreamKey, window_size: int,
-        capacity: int, on_delivery: DeliveryHandler,
+        capacity: int, on_delivery,
     ) -> None:
         self.transport = transport
         self.peer, self.session, self.stream_id = key
@@ -178,7 +176,7 @@ class ReliableUDP:
 
     def __init__(
         self, local_address: Address, cipher: PayloadCipher | None,
-        on_delivery: DeliveryHandler,
+        on_delivery,
     ) -> None:
         self.local_address = local_address
         self.cipher = cipher
