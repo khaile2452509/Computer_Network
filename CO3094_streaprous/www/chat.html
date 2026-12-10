@@ -1,224 +1,387 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="vi">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chat</title>
-<link rel="stylesheet" href="/css/chat.css">
-</head>
-<body>
-<section id="login-view">
-  <h2>Đăng nhập</h2>
-  <form id="login-form">
-    <input id="username" placeholder="Tên đăng nhập" autocomplete="username" required>
-    <input id="password" type="password" placeholder="Mật khẩu" autocomplete="current-password" required>
-    <button>Đăng nhập</button>
-  </form>
-</section>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat</title>
+  <link rel="stylesheet" href="/css/chat.css">
 
-<div id="chat-view" hidden>
-  <p><b id="title"></b> <button id="logout">Đăng xuất</button></p>
-  <div class="layout">
-    <div>
-      <section>
-        <h2 id="channel-title"></h2>
-        <ul id="messages" aria-live="polite"></ul>
-        <form id="message-form">
-          <input id="message-text" placeholder="Nhập tin nhắn" required>
-          <button>Gửi</button>
-        </form>
-      </section>
-      <section>
-        <h2>Gửi file</h2>
-        <form id="file-form">
-          <select id="file-to" aria-label="Người nhận" required></select>
-          <input id="file-path" placeholder="Đường dẫn file trên máy này" required>
-          <button>Gửi</button>
-        </form>
-        <ul id="progress"></ul>
-      </section>
-    </div>
-    <div>
-      <section>
-        <h2>Kênh</h2>
-        <ul id="channels" class="clickable"></ul>
-        <form id="channel-form">
-          <input id="channel-name" placeholder="Tham gia kênh" maxlength="32" required>
-          <button>+</button>
-        </form>
-      </section>
-      <section>
-        <h2>Đang online (bấm để nhắn riêng)</h2>
-        <ul id="users" class="clickable"></ul>
-      </section>
-      <section>
-        <h2>File đã nhận</h2>
-        <ul id="files"></ul>
-      </section>
+  <script>
+    let currentChannel = "general";
+    let lastList = null;
+    let timer = null;
+    const seenCounts = {};
+
+    async function login() {
+      const username = document.getElementById("username").value;
+      const password = document.getElementById("password").value;
+      document.getElementById("error").textContent = "";
+
+      const response = await fetch("/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ username: username, token: password })
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        document.getElementById("password").value = "";
+        getList();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    async function logout() {
+      document.getElementById("error").textContent = "";
+
+      const response = await fetch("/logout", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        }
+      });
+      const result = await response.json();
+
+      if (response.ok || response.status === 401) {
+        showLogin();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    async function getList() {
+      clearTimeout(timer);
+      const response = await fetch("/get-list").catch(() => null);
+
+      if (response !== null && response.status === 401) {
+        showLogin();
+        return;
+      }
+
+      clearTimeout(timer);
+      timer = setTimeout(getList, 1000);
+
+      if (response === null || !response.ok) {
+        document.getElementById("connection").textContent = "Không kết nối được server";
+        return;
+      }
+
+      document.getElementById("connection").textContent = "";
+      lastList = await response.json();
+      showChat();
+    }
+
+    async function sendMessage() {
+      const text = document.getElementById("message-text").value;
+      document.getElementById("error").textContent = "";
+
+      let path = "/broadcast-peer";
+      let message = { channel: currentChannel, text: text };
+      if (currentChannel.startsWith("@")) {
+        path = "/send-peer";
+        message = { peer: currentChannel.slice(1), text: text };
+      }
+
+      const response = await fetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(message)
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        document.getElementById("message-text").value = "";
+        getList();
+      } else if (response.status === 401) {
+        showLogin();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    async function sendFile() {
+      const path = document.getElementById("file-path").value;
+      const receiver = document.getElementById("file-receiver").value;
+      document.getElementById("error").textContent = "";
+
+      const response = await fetch("/send-file", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ path: path, receiver: receiver })
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        document.getElementById("file-path").value = "";
+        getList();
+      } else if (response.status === 401) {
+        showLogin();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    async function addChannel() {
+      const channel = document.getElementById("channel-name").value.trim();
+      document.getElementById("error").textContent = "";
+
+      const response = await fetch("/add-list", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ channel: channel })
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        document.getElementById("channel-name").value = "";
+        lastList.channels = result.channels;
+        openChannel(channel);
+      } else if (response.status === 401) {
+        showLogin();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    async function connectPeer(peer) {
+      document.getElementById("error").textContent = "";
+
+      const response = await fetch("/connect-peer", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ peer: peer })
+      });
+      const result = await response.json();
+
+      if (response.ok) {
+        if (!lastList.channels.includes(result.channel)) {
+          lastList.channels.push(result.channel);
+        }
+        openChannel(result.channel);
+      } else if (response.status === 401) {
+        showLogin();
+      } else {
+        document.getElementById("error").textContent = result.error;
+      }
+    }
+
+    function openChannel(channel) {
+      currentChannel = channel;
+      showChat();
+    }
+
+    function showLogin() {
+      clearTimeout(timer);
+      document.title = "Chat";
+      document.getElementById("chat-view").hidden = true;
+      document.getElementById("login-view").hidden = false;
+    }
+
+    function showChat() {
+      document.getElementById("login-view").hidden = true;
+      document.getElementById("chat-view").hidden = false;
+      document.getElementById("title").textContent = "Xin chào, " + lastList.username;
+
+      if (!lastList.channels.includes(currentChannel)) {
+        currentChannel = "general";
+      }
+
+      showChannels();
+      showMessages();
+      showUsers();
+      showProgress();
+      showFiles();
+    }
+
+    function showChannels() {
+      const channelList = document.getElementById("channels");
+      channelList.textContent = "";
+      let totalUnread = 0;
+
+      for (const channel of lastList.channels) {
+        const count = lastList.messages.filter((message) => message.channel === channel).length;
+        if (seenCounts[channel] === undefined || (channel === currentChannel && !document.hidden)) {
+          seenCounts[channel] = count;
+        }
+        const unread = count - seenCounts[channel];
+        totalUnread = totalUnread + unread;
+
+        let name = "#" + channel;
+        if (channel.startsWith("@")) {
+          name = channel;
+        }
+        if (unread > 0) {
+          name = name + " (" + unread + " mới)";
+        }
+
+        const item = addItem(channelList, name);
+        item.onclick = () => openChannel(channel);
+        if (channel === currentChannel) {
+          item.className = "active";
+        }
+      }
+
+      if (totalUnread > 0) {
+        document.title = "(" + totalUnread + ") Chat";
+      } else {
+        document.title = "Chat";
+      }
+    }
+
+    function showMessages() {
+      if (currentChannel.startsWith("@")) {
+        document.getElementById("channel-title").textContent = "Nhắn riêng với " + currentChannel.slice(1);
+      } else {
+        document.getElementById("channel-title").textContent = "Kênh #" + currentChannel;
+      }
+
+      const messageList = document.getElementById("messages");
+      const oldScroll = messageList.scrollTop;
+      const atBottom = messageList.scrollHeight - oldScroll - messageList.clientHeight < 40;
+      messageList.textContent = "";
+
+      for (const message of lastList.messages) {
+        if (message.channel === currentChannel) {
+          addItem(messageList, message.Sender + ": " + message.Text);
+        }
+      }
+
+      if (atBottom) {
+        messageList.scrollTop = messageList.scrollHeight;
+      } else {
+        messageList.scrollTop = oldScroll;
+      }
+    }
+
+    function showUsers() {
+      const userList = document.getElementById("users");
+      const receiverSelect = document.getElementById("file-receiver");
+      const oldReceiver = receiverSelect.value;
+      userList.textContent = "";
+      receiverSelect.textContent = "";
+
+      for (const user of lastList.users) {
+        if (user !== lastList.username) {
+          const item = addItem(userList, user);
+          item.onclick = () => connectPeer(user);
+
+          const option = document.createElement("option");
+          option.textContent = user;
+          option.selected = user === oldReceiver;
+          receiverSelect.append(option);
+        }
+      }
+    }
+
+    function showProgress() {
+      const progressList = document.getElementById("progress");
+      progressList.textContent = "";
+
+      for (const file of lastList.progress) {
+        let action = "Nhận";
+        if (file.direction === "send") {
+          action = "Gửi";
+        }
+        const item = addItem(progressList,
+          action + " " + file.file + " (" + file.peer + "): " + file.done + "/" + file.total + " chunk");
+
+        const bar = document.createElement("progress");
+        bar.max = Math.max(file.total, 1);
+        bar.value = file.done;
+        item.append(bar);
+      }
+
+      for (const transfer of lastList.transfers) {
+        if (transfer.status === "DONE") {
+          addItem(progressList, transfer.file + " → " + transfer.receiver + ": đã gửi xong");
+        } else if (transfer.status === "FAILED") {
+          addItem(progressList, transfer.file + " → " + transfer.receiver + ": thất bại (" + transfer.error + ")");
+        }
+      }
+    }
+
+    function showFiles() {
+      const fileList = document.getElementById("files");
+      fileList.textContent = "";
+
+      for (const file of lastList.files) {
+        addItem(fileList, file);
+      }
+    }
+
+    function addItem(list, text) {
+      const item = document.createElement("li");
+      item.textContent = text;
+      list.append(item);
+      return item;
+    }
+  </script>
+</head>
+<body onload="getList()">
+  <section id="login-view">
+    <h2>Đăng nhập</h2>
+    <form onsubmit="login(); return false;">
+      <input type="text" id="username" placeholder="Tên đăng nhập" autocomplete="username" required>
+      <input type="password" id="password" placeholder="Mật khẩu" autocomplete="current-password" required>
+      <button>Đăng nhập</button>
+    </form>
+  </section>
+
+  <div id="chat-view" hidden>
+    <p><b id="title"></b> <button onclick="logout()">Đăng xuất</button></p>
+    <div class="layout">
+      <div>
+        <section>
+          <h2 id="channel-title"></h2>
+          <ul id="messages" aria-live="polite"></ul>
+          <form onsubmit="sendMessage(); return false;">
+            <input type="text" id="message-text" placeholder="Nhập tin nhắn" required>
+            <button>Gửi</button>
+          </form>
+        </section>
+        <section>
+          <h2>Gửi file</h2>
+          <form onsubmit="sendFile(); return false;">
+            <select id="file-receiver" aria-label="Người nhận" required></select>
+            <input type="text" id="file-path" placeholder="Đường dẫn file trên máy này" required>
+            <button>Gửi</button>
+          </form>
+          <ul id="progress"></ul>
+        </section>
+      </div>
+      <div>
+        <section>
+          <h2>Kênh</h2>
+          <ul id="channels" class="clickable"></ul>
+          <form onsubmit="addChannel(); return false;">
+            <input type="text" id="channel-name" placeholder="Tham gia kênh" maxlength="32" required>
+            <button>+</button>
+          </form>
+        </section>
+        <section>
+          <h2>Đang online (bấm để nhắn riêng)</h2>
+          <ul id="users" class="clickable"></ul>
+        </section>
+        <section>
+          <h2>File đã nhận</h2>
+          <ul id="files"></ul>
+        </section>
+      </div>
     </div>
   </div>
-</div>
-<p id="error" role="alert"></p>
 
-<script>
-const $ = (id) => document.getElementById(id);
-const STATUS = { DONE: "đã gửi xong", FAILED: "thất bại" };
-const seen = {};
-let current = "general";
-let state = null;
-let timer = null;
-
-async function api(method, path, body) {
-  const response = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: body && JSON.stringify(body),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw Object.assign(new Error(data.error || "Lỗi " + response.status), { status: response.status });
-  }
-  return data;
-}
-
-function fill(list, items) {
-  list.replaceChildren(...items.map(({ text, onClick, active, bar }) => {
-    const li = document.createElement("li");
-    li.textContent = text;
-    if (onClick) li.onclick = onClick;
-    if (active) li.className = "active";
-    if (bar) li.append(bar);
-    return li;
-  }));
-}
-
-function progressBar(done, total) {
-  const bar = document.createElement("progress");
-  bar.max = total || 1;
-  bar.value = total ? done : 1;
-  return bar;
-}
-
-function render(newState) {
-  state = newState;
-  $("login-view").hidden = true;
-  $("chat-view").hidden = false;
-  $("title").textContent = "Xin chào, " + state.username;
-  if (!state.channels.includes(current)) current = "general";
-
-  const count = (channel) => state.messages.filter((m) => m.channel === channel).length;
-  if (!document.hidden) seen[current] = count(current);
-  let unreadTotal = 0;
-  fill($("channels"), state.channels.map((channel) => {
-    seen[channel] ??= count(channel);
-    const unread = count(channel) - seen[channel];
-    unreadTotal += unread;
-    const name = channel.startsWith("@") ? channel : "#" + channel;
-    return {
-      text: unread ? `${name} (${unread} mới)` : name,
-      active: channel === current,
-      onClick: () => { current = channel; render(state); },
-    };
-  }));
-  document.title = (unreadTotal ? `(${unreadTotal}) ` : "") + "Chat";
-
-  $("channel-title").textContent = current.startsWith("@") ? "Nhắn riêng với " + current.slice(1) : "Kênh #" + current;
-  const box = $("messages");
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  fill(box, state.messages.filter((m) => m.channel === current).map((m) => ({ text: `${m.Sender}: ${m.Text}` })));
-  if (atBottom) box.scrollTop = box.scrollHeight;
-
-  const others = state.users.filter((user) => user !== state.username);
-  fill($("users"), others.map((user) => ({ text: user, onClick: () => run(openPeer, user) })));
-  const chosen = $("file-to").value;
-  $("file-to").replaceChildren(...others.map((user) => new Option(user)));
-  if (others.includes(chosen)) $("file-to").value = chosen;
-
-  fill($("progress"), [
-    ...state.progress.map((row) => ({
-      text: `${row.direction === "send" ? "Gửi" : "Nhận"} ${row.file} (${row.peer}): ${row.done}/${row.total} chunk`,
-      bar: progressBar(row.done, row.total),
-    })),
-    ...state.transfers.filter((t) => t.status !== "SENDING").map((t) => ({
-      text: `${t.file} → ${t.receiver}: ${STATUS[t.status]}${t.error ? ` (${t.error})` : ""}`,
-    })),
-  ]);
-  fill($("files"), state.files.map((file) => ({ text: file })));
-}
-
-function showLogin() {
-  clearTimeout(timer);
-  $("chat-view").hidden = true;
-  $("login-view").hidden = false;
-}
-
-async function poll() {
-  clearTimeout(timer);
-  try {
-    render(await api("GET", "/get-list"));
-  } catch (error) {
-    if (error.status === 401) return showLogin();
-  }
-  timer = setTimeout(poll, 1000);
-}
-
-async function run(action, ...args) {
-  $("error").textContent = "";
-  try {
-    await action(...args);
-  } catch (error) {
-    if (error.status === 401) return showLogin();
-    $("error").textContent = error.message;
-  }
-}
-
-function onSubmit(formId, action) {
-  $(formId).addEventListener("submit", (event) => {
-    event.preventDefault();
-    run(action);
-  });
-}
-
-async function openPeer(peer) {
-  current = (await api("POST", "/connect-peer", { peer })).channel;
-  render(await api("GET", "/get-list"));
-}
-
-onSubmit("login-form", async () => {
-  await api("POST", "/login", { username: $("username").value, token: $("password").value });
-  $("password").value = "";
-  poll();
-});
-
-onSubmit("message-form", async () => {
-  const text = $("message-text").value;
-  if (current.startsWith("@")) {
-    await api("POST", "/send-peer", { peer: current.slice(1), text });
-  } else {
-    await api("POST", "/broadcast-peer", { channel: current, text });
-  }
-  $("message-text").value = "";
-});
-
-onSubmit("file-form", async () => {
-  await api("POST", "/send-file", { path: $("file-path").value, receiver: $("file-to").value });
-  $("file-path").value = "";
-});
-
-onSubmit("channel-form", async () => {
-  const channel = $("channel-name").value.trim();
-  await api("POST", "/add-list", { channel });
-  current = channel;
-  $("channel-name").value = "";
-  render(await api("GET", "/get-list"));
-});
-
-$("logout").onclick = async () => {
-  await api("POST", "/logout").catch(() => {});
-  showLogin();
-};
-
-poll();
-</script>
+  <p id="connection" role="status"></p>
+  <p id="error" role="alert"></p>
 </body>
 </html>
