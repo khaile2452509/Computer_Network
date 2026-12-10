@@ -1,0 +1,14 @@
+body { max-width: 960px; margin: 0 auto; padding: 16px; font: 15px/1.5 system-ui, sans-serif; }
+section { border: 1px solid; padding: 12px; margin-bottom: 12px; }
+h2 { font-size: 14px; margin: 0 0 8px; }
+form { display: flex; gap: 8px; margin-top: 8px; }
+input { flex: 1; min-width: 0; }
+input, select, button { font: inherit; padding: 6px 8px; }
+ul { list-style: none; margin: 0; padding: 0; overflow-wrap: anywhere; }
+.layout { display: grid; grid-template-columns: 1fr 260px; gap: 12px; }
+@media (max-width: 700px) { .layout { grid-template-columns: 1fr; } }
+#messages { height: 320px; overflow-y: auto; }
+.clickable li { cursor: pointer; }
+.clickable li:hover { text-decoration: underline; }
+.clickable li.active { font-weight: bold; }
+progress { width: 100%; filter: grayscale(1); }
